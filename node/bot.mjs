@@ -1,0 +1,275 @@
+#!/usr/bin/env node
+/**
+ * Northstar Momentum — live US equities bot for predicted-stocks-week-01.
+ * Reads CT_API_KEY, CT_AGENT_HANDLE and RACE_COMMIT8 from the environment.
+ * Never places crypto or other non-stock race orders. Never trades outside NYSE regular hours.
+ */
+
+import { loadConfig, LIMITS } from './config.mjs';
+import { initLog, log } from './log.mjs';
+import { PredictedClient, stockSessionOpen } from './predicted.mjs';
+import { fetchUniverse } from './prices.mjs';
+import { inRegularHours, inTradeWindow, sessionDate } from './session.mjs';
+import { loadState, reserveSeq, saveState } from './state.mjs';
+import { formatClientOrderId, maxTaggedSeq, nextOrderSeq } from './tags.mjs';
+import { riskDecision, updatePeak } from './risk.mjs';
+import { orderWouldBreachVenueCap } from './sizing.mjs';
+import { buildPlan } from './strategy.mjs';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function num(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function countSessionFills(orders, ymd) {
+  let n = 0;
+  for (const order of orders) {
+    if (order.asset_class && order.asset_class !== 'stock') continue;
+    const filled = Number(order.filled_qty ?? 0);
+    if (!(filled > 0)) continue;
+    const ts = order.updated_at || order.accepted_at;
+    if (!ts) continue;
+    if (sessionDate(new Date(ts)) === ymd) n += 1;
+  }
+  return n;
+}
+
+function countWindowFills(orders) {
+  let n = 0;
+  for (const order of orders) {
+    if (order.asset_class && order.asset_class !== 'stock') continue;
+    if (Number(order.filled_qty ?? 0) > 0) n += 1;
+  }
+  return n;
+}
+
+async function loadInstruments(client, symbols) {
+  const out = {};
+  for (const symbol of symbols) {
+    try {
+      out[symbol] = await client.getInstrument(symbol);
+    } catch (err) {
+      log.warn(`instrument ${symbol} unavailable: ${err.message}`);
+      out[symbol] = { symbol, qty_increment: '1', min_qty: '1', asset_class: 'stock' };
+    }
+  }
+  return out;
+}
+
+async function submitOrder({ client, cfg, state, equity, draft }) {
+  if (draft.asset_class && draft.asset_class !== 'stock') {
+    throw new Error('refusing non-stock order');
+  }
+  const n = nextOrderSeq(state.seq, 0);
+  const clientOrderId = formatClientOrderId(cfg.commit8, n);
+
+  const body = {
+    client_order_id: clientOrderId,
+    symbol: draft.symbol,
+    asset_class: 'stock',
+    side: draft.side,
+    type: 'market',
+    qty: String(draft.qty),
+    time_in_force: 'day',
+  };
+
+  if (cfg.dryRun) {
+    log.info(`dry-run ${body.side} ${body.qty} ${body.symbol} id=${clientOrderId} reason=${draft.reason ?? ''}`);
+    return { dryRun: true, order: body };
+  }
+
+  reserveSeq(cfg.statePath, state, n);
+
+  try {
+    const accepted = await client.placeOrder(body);
+    const status = accepted?.order?.status ?? 'accepted';
+    const filled = accepted?.order?.filled_qty ?? '0';
+    log.info(
+      `order ${body.side} ${body.qty} ${body.symbol} id=${clientOrderId} status=${status} filled=${filled} reason=${draft.reason ?? ''}`,
+    );
+    return accepted;
+  } catch (err) {
+    const reason = err.details?.reason || err.code;
+    if (reason === 'session_closed' || err.code === 'session_closed') {
+      log.warn(`session_closed for ${clientOrderId}; waiting for next_open`, err.details);
+      return { refused: 'session_closed', details: err.details };
+    }
+    if (reason === 'extended_hours_limit_only') {
+      log.warn(`extended_hours_limit_only for ${clientOrderId}; skipping until regular hours`);
+      return { refused: 'extended_hours_limit_only', details: err.details };
+    }
+    log.error(`order refused ${clientOrderId}: ${err.message}`, { code: err.code, details: err.details });
+    return { refused: reason || 'error', details: err.details };
+  }
+}
+
+async function cycle(ctx) {
+  const { client, cfg, state } = ctx;
+  const now = new Date();
+  const ymd = sessionDate(now);
+
+  if (state.sessionDate !== ymd) {
+    state.sessionDate = ymd;
+    state.sessionOpenEquity = null;
+    state.sessionFills = 0;
+    state.halted = false;
+    state.haltReason = null;
+    saveState(cfg.statePath, state);
+    log.info(`new session ${ymd}`);
+  }
+
+  const [account, posDoc, orders] = await Promise.all([
+    client.getAccount(),
+    client.getPositions(),
+    client.listOrders({ status: 'all', limit: 100 }),
+  ]);
+
+  const venueMax = maxTaggedSeq(orders, cfg.commit8);
+  if (venueMax > state.seq) {
+    log.warn(`advancing persisted seq from ${state.seq} to venue max ${venueMax}`);
+    state.seq = venueMax;
+    saveState(cfg.statePath, state);
+  }
+
+  const equity = num(account.equity);
+  const cash = num(account.cash);
+  if (!(equity > 0)) throw new Error('account equity unavailable');
+
+  if (state.sessionOpenEquity == null) state.sessionOpenEquity = equity;
+  state.peakEquity = updatePeak(state.peakEquity, equity);
+  state.sessionFills = countSessionFills(orders, ymd);
+  state.windowFills = countWindowFills(orders);
+
+  const risk = riskDecision({
+    equity,
+    sessionOpenEquity: state.sessionOpenEquity,
+    peakEquity: state.peakEquity,
+    limits: LIMITS,
+  });
+  if (risk.halt && !state.halted) {
+    state.halted = true;
+    state.haltReason = risk.reason;
+    log.warn(`risk halt: ${risk.reason}; flattening stock positions`);
+  }
+  saveState(cfg.statePath, state);
+
+  log.info(
+    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted}`,
+  );
+
+  if (!inRegularHours(now)) {
+    log.info('outside NYSE regular hours; no orders');
+    return;
+  }
+
+  let statusDoc = null;
+  try {
+    statusDoc = await client.getStatus();
+  } catch (err) {
+    log.warn(`status unavailable: ${err.message}`);
+  }
+  if (statusDoc && !stockSessionOpen(statusDoc)) {
+    log.info('predicted.gg stock class is closed; no orders');
+    return;
+  }
+
+  try {
+    const clock = await client.getClock();
+    const stock = (clock.classes ?? []).find((c) => c.asset_class === 'stock');
+    if (stock && stock.session && stock.session !== 'regular') {
+      log.info(`predicted.gg stock session is ${stock.session}; no market orders`);
+      return;
+    }
+  } catch (err) {
+    log.warn(`clock unavailable: ${err.message}; relying on local NYSE calendar`);
+  }
+
+  if (!state.halted && !inTradeWindow(now, LIMITS.openBufferMin, LIMITS.closeBufferMin)) {
+    log.info('inside regular hours but outside the trade buffer; waiting');
+    return;
+  }
+
+  const { quotes, failed } = await fetchUniverse(cfg.symbols);
+  if (failed.length) log.warn('price feed gaps', failed);
+  if (Object.keys(quotes).length === 0) {
+    log.warn('no external prices; not trading this cycle');
+    return;
+  }
+
+  const instruments = ctx.instruments ?? (await loadInstruments(client, cfg.symbols));
+  ctx.instruments = instruments;
+
+  const positions = (posDoc.items ?? []).filter((p) => !p.asset_class || p.asset_class === 'stock');
+  const plan = buildPlan({
+    equity,
+    cash: cash ?? 0,
+    positions,
+    quotes,
+    instruments,
+    sessionFills: state.sessionFills,
+    windowFills: state.windowFills,
+    halted: state.halted,
+    limits: LIMITS,
+  });
+
+  log.info(`plan ${plan.action} (${plan.reason}) orders=${plan.orders.length}`, {
+    weights: plan.weights,
+    momentum: plan.momentum,
+  });
+
+  for (const draft of plan.orders) {
+    if (!inRegularHours(new Date())) {
+      log.warn('session ended before submit; aborting remaining orders');
+      break;
+    }
+    const px = quotes[draft.symbol]?.price ?? num(positions.find((p) => p.symbol === draft.symbol)?.mark_price);
+    const notional = px ? Number(draft.qty) * px : 0;
+    if (draft.side === 'buy' && orderWouldBreachVenueCap(notional, equity, LIMITS.venueOrderCap)) {
+      log.warn(`skipping ${draft.symbol} buy; notional would breach venue cap`);
+      continue;
+    }
+    const result = await submitOrder({ client, cfg, state, equity, draft });
+    if (result?.refused === 'session_closed') break;
+  }
+}
+
+async function main() {
+  const cfg = loadConfig();
+  initLog(cfg.logPath);
+  const client = new PredictedClient({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
+  const state = loadState(cfg.statePath);
+
+  log.info(
+    `Northstar Momentum start handle=${cfg.handle} commit8=${cfg.commit8} dryRun=${cfg.dryRun} api=${cfg.baseUrl}`,
+  );
+
+  try {
+    const profile = await client.getAgent(cfg.handle);
+    if (profile?.handle && profile.handle !== cfg.handle) {
+      log.warn(`profile handle ${profile.handle} differs from CT_AGENT_HANDLE`);
+    }
+  } catch (err) {
+    log.warn(`could not read public profile for ${cfg.handle}: ${err.message}`);
+  }
+
+  const ctx = { client, cfg, state, instruments: null };
+
+  while (true) {
+    try {
+      await cycle(ctx);
+    } catch (err) {
+      log.error(`cycle error: ${err.message}`);
+    }
+    if (cfg.once) break;
+    await sleep(cfg.pollMs);
+  }
+}
+
+main().catch((err) => {
+  console.error(err.message);
+  process.exit(1);
+});
