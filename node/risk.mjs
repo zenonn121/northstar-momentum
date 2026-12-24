@@ -12,13 +12,13 @@ export function riskDecision({ equity, sessionOpenEquity, peakEquity, limits }) 
   }
   if (Number.isFinite(sessionOpenEquity) && sessionOpenEquity > 0) {
     const dayRet = equity / sessionOpenEquity - 1;
-    if (dayRet <= -limits.dailyLossFrac) {
+    if (dayRet <= -limits.dailyLossFrac + 1e-12) {
       return { halt: true, flatten: true, delever: true, reason: `daily_loss_${(dayRet * 100).toFixed(3)}pct` };
     }
   }
   if (Number.isFinite(peakEquity) && peakEquity > 0) {
     const dd = 1 - equity / peakEquity;
-    if (dd >= limits.peakDrawdownFrac) {
+    if (dd + 1e-12 >= limits.peakDrawdownFrac) {
       return { halt: true, flatten: true, delever: true, reason: `peak_drawdown_${(dd * 100).toFixed(3)}pct` };
     }
   }
@@ -79,6 +79,58 @@ export function flattenOrders(positions) {
     });
   }
   return out;
+}
+
+function markedLongs(positions, quotes) {
+  const marked = [];
+  let gross = 0;
+  for (const pos of positions ?? []) {
+    if (pos.asset_class && pos.asset_class !== 'stock') continue;
+    const qty = Number(pos.qty);
+    if (!(qty > 0)) continue;
+    const px = Number(pos.mark_price ?? quotes?.[pos.symbol]?.price);
+    if (!(px > 0)) continue;
+    const value = qty * px;
+    gross += value;
+    marked.push({ pos, qty, px, value });
+  }
+  return { marked, gross };
+}
+
+function floorToIncrement(qty, increment) {
+  const inc = increment > 0 ? increment : 1;
+  if (inc >= 1) return Math.floor(qty / inc) * inc;
+  const steps = Math.floor(qty / inc + 1e-12);
+  return steps * inc;
+}
+
+/** Sell each long down by the same fraction so gross lands near targetGrossFrac. */
+export function proportionalTrimOrders(positions, quotes, equity, targetGrossFrac, instruments = {}, reason = 'profit_lock_trim') {
+  const eq = Number(equity);
+  if (!(eq > 0)) return flattenOrders(positions);
+  const { marked, gross } = markedLongs(positions, quotes);
+  const targetGross = eq * targetGrossFrac;
+  if (!(gross > targetGross + 1e-6)) return [];
+  const scale = targetGross / gross;
+  const orders = [];
+  for (const row of marked) {
+    const inst = instruments[row.pos.symbol] ?? {};
+    const inc = Number(inst.qty_increment ?? 1) || 1;
+    const minQty = Number(inst.min_qty ?? 1) || 1;
+    const keep = floorToIncrement(row.qty * scale, inc);
+    let sellQty = row.qty - keep;
+    sellQty = floorToIncrement(sellQty, inc);
+    if (sellQty < minQty) continue;
+    if (row.qty - sellQty < minQty) sellQty = row.qty;
+    orders.push({
+      symbol: row.pos.symbol,
+      side: 'sell',
+      qty: String(sellQty),
+      reduceOnly: true,
+      reason,
+    });
+  }
+  return orders;
 }
 
 /** Sell down toward a lower gross exposure without flattening the whole book. */

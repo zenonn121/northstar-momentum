@@ -2,35 +2,86 @@
 
 export const DEFAULT_API_URL = 'https://api.predicted.gg';
 export const DEFAULT_HANDLE = 'northstar-momentum-pcv4';
-export const UNIVERSE = ['SPY', 'AAPL', 'MSFT', 'JPM', 'XOM'];
+
+/** Candidate book: liquid stocks and levered ETFs. Runtime keeps only asset_class stock. */
+export const UNIVERSE = [
+  'TQQQ',
+  'SOXL',
+  'UPRO',
+  'TECL',
+  'NVDL',
+  'TSLL',
+  'NVDA',
+  'TSLA',
+  'QQQ',
+  'SPY',
+];
 
 export const LIMITS = {
   maxOrderFrac: 0.20,
   venueOrderCap: 0.25,
-  maxNameFrac: 0.40,
-  maxGrossFrac: 1.50,
+  maxNameFrac: 0.90,
+  maxNames: 4,
+  minNames: 2,
+  maxGrossFrac: 1.95,
   venueMaxLeverage: 2.0,
   initialMarginRate: 0.50,
   maintenanceMarginRate: 0.25,
-  buyingPowerUseFrac: 0.85,
-  dailyLossFrac: 0.015,
-  peakDrawdownFrac: 0.03,
+  buyingPowerUseFrac: 0.975,
+  dailyLossFrac: 0.05,
+  peakDrawdownFrac: 0.10,
   maintenanceDeleverRatio: 1.50,
-  maintenanceFlattenRatio: 1.20,
-  minBuyingPowerFrac: 0.08,
-  deleverGrossFrac: 1.00,
-  targetDailyVol: 0.012,
-  minTradeNotional: 200,
-  activityNotional: 400,
+  maintenanceFlattenRatio: 1.25,
+  minBuyingPowerFrac: 0.015,
+  deleverGrossFrac: 1.40,
+  targetDailyVol: 0.08,
+  minTradeNotional: 250,
+  activityNotional: 500,
   fillsPerSessionTarget: 6,
   fillsPerSessionMin: 4,
   fillsPerSessionMax: 8,
   windowFillFloor: 10,
-  maxOrdersPerCycle: 10,
-  pollMs: 120_000,
+  maxOrdersPerCycle: 12,
+  instrumentRetryMs: 300_000,
+  pendingHaltMaxTries: 3,
+  pendingHaltTimeoutMs: 180_000,
+  pollMs: 60_000,
   openBufferMin: 5,
   closeBufferMin: 8,
+  profitLockArmFrac: 0.01,
+  profitLockTierAGivebackFrac: 0.40,
+  profitLockTierBGivebackFrac: 0.60,
+  profitLockTrimGrossFrac: 1.0,
+  nearCloseMinutes: 10,
+  nearCloseGainFrac: 0.005,
 };
+
+const PROFIT_LOCK_DEFAULTS = {
+  profitLockArmFrac: 0.01,
+  profitLockTierAGivebackFrac: 0.40,
+  profitLockTierBGivebackFrac: 0.60,
+  profitLockTrimGrossFrac: 1.0,
+  nearCloseMinutes: 10,
+  nearCloseGainFrac: 0.005,
+};
+
+function envNumber(env, name, fallback) {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/** Overlay optional profit-lock env vars onto LIMITS. */
+export function applyLimitOverrides(env = process.env) {
+  LIMITS.profitLockArmFrac = envNumber(env, 'PROFIT_LOCK_ARM_FRAC', PROFIT_LOCK_DEFAULTS.profitLockArmFrac);
+  LIMITS.profitLockTierAGivebackFrac = envNumber(env, 'PROFIT_LOCK_TIER_A_GIVEBACK_FRAC', PROFIT_LOCK_DEFAULTS.profitLockTierAGivebackFrac);
+  LIMITS.profitLockTierBGivebackFrac = envNumber(env, 'PROFIT_LOCK_TIER_B_GIVEBACK_FRAC', PROFIT_LOCK_DEFAULTS.profitLockTierBGivebackFrac);
+  LIMITS.profitLockTrimGrossFrac = envNumber(env, 'PROFIT_LOCK_TRIM_GROSS_FRAC', PROFIT_LOCK_DEFAULTS.profitLockTrimGrossFrac);
+  LIMITS.nearCloseMinutes = envNumber(env, 'NEAR_CLOSE_MINUTES', PROFIT_LOCK_DEFAULTS.nearCloseMinutes);
+  LIMITS.nearCloseGainFrac = envNumber(env, 'NEAR_CLOSE_GAIN_FRAC', PROFIT_LOCK_DEFAULTS.nearCloseGainFrac);
+  return LIMITS;
+}
 
 function required(name) {
   const val = process.env[name]?.trim();
@@ -39,6 +90,8 @@ function required(name) {
 }
 
 export function loadConfig(argv = process.argv.slice(2)) {
+  applyLimitOverrides();
+  const closeOverride = process.env.SESSION_CLOSE?.trim() || null;
   const dryRun = argv.includes('--dry-run') || process.env.DRY_RUN === '1';
   const once = argv.includes('--once') || process.env.ONCE === '1';
   const apiKey = required('CT_API_KEY');
@@ -64,5 +117,6 @@ export function loadConfig(argv = process.argv.slice(2)) {
     symbols: UNIVERSE.slice(),
     statePath: process.env.NORTHSTAR_STATE_PATH?.trim() || new URL('./.northstar-state.json', import.meta.url).pathname,
     logPath: process.env.NORTHSTAR_LOG_PATH?.trim() || new URL('../logs/northstar.log', import.meta.url).pathname,
+    sessionClose: closeOverride || null,
   };
 }

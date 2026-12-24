@@ -28,6 +28,21 @@ export function momentumOn(closes) {
   return last > slow && fast >= slow;
 }
 
+/** Intraday trend: last print above the session open, or above the prior close. */
+export function intradayStrength(quote) {
+  const openRet = Number(quote?.openReturn);
+  const dayRet = Number(quote?.dayReturn);
+  if (Number.isFinite(openRet)) return openRet;
+  if (Number.isFinite(dayRet)) return dayRet;
+  return null;
+}
+
+export function trendEntry(quote, closes) {
+  const strength = intradayStrength(quote);
+  if (!(strength > 0)) return false;
+  return momentumOn(closes) || strength > 0.004;
+}
+
 export function clip(n, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
 }
@@ -111,21 +126,48 @@ export function splitQty(totalQty, price, equity, limits, qtyIncrement = 1, minQ
   return chunks;
 }
 
-/** Long stock buying power: initial margin is 50%, so $1 of BP funds $2 of stock. */
+/**
+ * predicted.gg buying_power is notional room up to 2x equity (2*equity - gross),
+ * not margin dollars. Allowed new buys = buying_power * buyingPowerUseFrac.
+ */
 export function maxBuyNotionalFromBuyingPower(buyingPower, limits) {
   const bp = Number(buyingPower);
   if (!Number.isFinite(bp) || bp <= 0) return 0;
-  const rate = limits.initialMarginRate > 0 ? limits.initialMarginRate : 0.5;
-  return (bp / rate) * (limits.buyingPowerUseFrac ?? 1);
+  return bp * (limits.buyingPowerUseFrac ?? 1);
+}
+
+/** Cap gross so implied 25% maintenance stays above the flatten cushion. */
+export function maintenanceSafeGrossFrac(limits) {
+  const maint = limits.maintenanceMarginRate ?? 0.25;
+  const flatten = limits.maintenanceFlattenRatio ?? 1.25;
+  const safe = 1 / (maint * flatten);
+  return Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2, safe);
 }
 
 export function grossExposureCap(equity, buyingPower, longMarketValue, limits) {
   const eq = Number(equity);
   if (!(eq > 0)) return 0;
-  const hard = Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2) * eq;
+  const hard = Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2, limits.safeGrossFrac ?? limits.maxGrossFrac) * eq;
   const room = maxBuyNotionalFromBuyingPower(buyingPower, limits);
   const current = Math.max(0, Number(longMarketValue) || 0);
   return Math.min(hard, current + room);
+}
+
+export function isReduceOrder(order) {
+  return order?.side === 'sell' || order?.reduceOnly === true;
+}
+
+/** Sells and reduce-only orders first. Truncation keeps every sell. */
+export function prioritizeOrders(orders, maxOrders) {
+  const sells = [];
+  const buys = [];
+  for (const order of orders ?? []) {
+    if (isReduceOrder(order)) sells.push(order);
+    else buys.push(order);
+  }
+  const cap = Number.isInteger(maxOrders) && maxOrders > 0 ? maxOrders : sells.length + buys.length;
+  const keptBuys = buys.slice(0, Math.max(0, cap - sells.length));
+  return [...sells, ...keptBuys];
 }
 
 export function orderWouldBreachVenueCap(notional, equity, venueCap = 0.25) {

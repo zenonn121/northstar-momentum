@@ -17,6 +17,12 @@ describe('order tagging', () => {
     assert.equal(formatClientOrderId('deadbeef', 42), 'mf1.deadbeef.42');
   });
 
+  it('matches the venue client_order_id pattern and stays within 64 characters', () => {
+    const id = formatClientOrderId('deadbeef', 999999);
+    assert.match(id, /^[A-Za-z0-9._:\-]{1,64}$/);
+    assert.match(id, /^mf1\.[0-9a-f]{8}\.[1-9][0-9]*$/);
+  });
+
   it('rejects a bad commit or counter', () => {
     assert.throws(() => formatClientOrderId('xyz', 1));
     assert.throws(() => formatClientOrderId('deadbeef', 0));

@@ -6,10 +6,13 @@ const EMPTY = {
   peakEquity: null,
   sessionDate: null,
   sessionOpenEquity: null,
+  sessionPeakEquity: null,
   sessionFills: 0,
   windowFills: 0,
   halted: false,
   haltReason: null,
+  profitLock: null,
+  profitLockReason: null,
   lastActivityAt: null,
 };
 

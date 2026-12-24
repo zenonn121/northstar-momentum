@@ -5,16 +5,20 @@
  * Never places crypto or other non-stock race orders. Never trades outside NYSE regular hours.
  */
 
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { loadConfig, LIMITS } from './config.mjs';
 import { initLog, log } from './log.mjs';
 import { PredictedClient, stockSessionOpen } from './predicted.mjs';
 import { fetchUniverse } from './prices.mjs';
-import { inRegularHours, inTradeWindow, sessionDate } from './session.mjs';
+import { inRegularHours, inTradeWindow, minutesToClose, sessionDate, setSessionCloseOverride } from './session.mjs';
 import { loadState, reserveSeq, saveState } from './state.mjs';
 import { formatClientOrderId, maxTaggedSeq, nextOrderSeq } from './tags.mjs';
 import { marginDecision, riskDecision, updatePeak } from './risk.mjs';
+import { profitLockDecision, updateSessionPeak } from './profit-lock.mjs';
 import { orderWouldBreachVenueCap } from './sizing.mjs';
 import { buildPlan } from './strategy.mjs';
+import { pendingStockOrders, shouldHoldForPending } from './pending.mjs';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -47,17 +51,46 @@ function countWindowFills(orders) {
   return n;
 }
 
+async function readVenueSession(client) {
+  let statusOpen = true;
+  let clockRegular = true;
+  let clockSession = null;
+  try {
+    const statusDoc = await client.getStatus();
+    if (statusDoc && !stockSessionOpen(statusDoc)) statusOpen = false;
+  } catch (err) {
+    log.warn(`status unavailable: ${err.message}`);
+  }
+  try {
+    const clock = await client.getClock();
+    const stock = (clock.classes ?? []).find((c) => c.asset_class === 'stock');
+    clockSession = stock?.session ?? null;
+    if (clockSession && clockSession !== 'regular') clockRegular = false;
+  } catch (err) {
+    log.warn(`clock unavailable: ${err.message}; relying on local NYSE calendar`);
+  }
+  return { statusOpen, clockRegular, clockSession, venueRegular: statusOpen && clockRegular };
+}
+
 async function loadInstruments(client, symbols) {
   const out = {};
+  const allowed = [];
+  const rejected = [];
   for (const symbol of symbols) {
     try {
-      out[symbol] = await client.getInstrument(symbol);
+      const inst = await client.getInstrument(symbol);
+      if (inst?.asset_class !== 'stock') {
+        log.warn(`skipping ${symbol}: asset_class=${inst?.asset_class ?? 'missing'}`);
+        rejected.push(symbol);
+        continue;
+      }
+      out[symbol] = inst;
+      allowed.push(symbol);
     } catch (err) {
       log.warn(`instrument ${symbol} unavailable: ${err.message}`);
-      out[symbol] = { symbol, qty_increment: '1', min_qty: '1', asset_class: 'stock' };
     }
   }
-  return out;
+  return { instruments: out, symbols: allowed, rejected };
 }
 
 async function submitOrder({ client, cfg, state, equity, draft }) {
@@ -107,17 +140,20 @@ async function submitOrder({ client, cfg, state, equity, draft }) {
   }
 }
 
-async function cycle(ctx) {
+export async function cycle(ctx) {
   const { client, cfg, state } = ctx;
-  const now = new Date();
+  const now = ctx.now instanceof Date ? ctx.now : new Date();
   const ymd = sessionDate(now);
 
   if (state.sessionDate !== ymd) {
     state.sessionDate = ymd;
     state.sessionOpenEquity = null;
+    state.sessionPeakEquity = null;
     state.sessionFills = 0;
     state.halted = false;
     state.haltReason = null;
+    state.profitLock = null;
+    state.profitLockReason = null;
     saveState(cfg.statePath, state);
     log.info(`new session ${ymd}`);
   }
@@ -143,15 +179,42 @@ async function cycle(ctx) {
   const longMarketValue = num(account.long_market_value);
   if (!(equity > 0)) throw new Error('account equity unavailable');
 
-  if (state.sessionOpenEquity == null) state.sessionOpenEquity = equity;
-  state.peakEquity = updatePeak(state.peakEquity, equity);
+  const venue = await readVenueSession(client);
+  const regularSession = inRegularHours(now) && venue.venueRegular;
+
+  if (regularSession) {
+    if (state.sessionOpenEquity == null) {
+      state.sessionOpenEquity = equity;
+      log.info(`regular-session start equity ${equity.toFixed(2)}`);
+    }
+    state.peakEquity = updatePeak(state.peakEquity, equity);
+    if (state.sessionPeakEquity == null) {
+      state.sessionPeakEquity = Math.max(state.sessionOpenEquity, equity);
+    } else {
+      state.sessionPeakEquity = updateSessionPeak(state.sessionPeakEquity, equity);
+    }
+    const lock = profitLockDecision({
+      equity,
+      sessionOpenEquity: state.sessionOpenEquity,
+      sessionPeakEquity: state.sessionPeakEquity,
+      lockState: state.profitLock,
+      minutesToClose: minutesToClose(now),
+      limits: LIMITS,
+    });
+    if (lock.lockState !== state.profitLock) {
+      log.warn(`profit lock ${lock.lockState ?? 'none'} (${lock.reason ?? 'clear'})`);
+    }
+    state.profitLock = lock.lockState;
+    state.profitLockReason = lock.reason;
+  }
+
   state.sessionFills = countSessionFills(orders, ymd);
   state.windowFills = countWindowFills(orders);
 
   const risk = riskDecision({
     equity,
-    sessionOpenEquity: state.sessionOpenEquity,
-    peakEquity: state.peakEquity,
+    sessionOpenEquity: regularSession ? state.sessionOpenEquity : null,
+    peakEquity: regularSession ? state.peakEquity : null,
     limits: LIMITS,
   });
   const margin = marginDecision({
@@ -161,7 +224,7 @@ async function cycle(ctx) {
     longMarketValue,
     limits: LIMITS,
   });
-  if ((risk.halt || margin.flatten) && !state.halted) {
+  if (regularSession && (risk.halt || margin.flatten) && !state.halted) {
     state.halted = true;
     state.haltReason = risk.reason || margin.reason;
     log.warn(`risk halt: ${state.haltReason}; flattening stock positions`);
@@ -169,74 +232,134 @@ async function cycle(ctx) {
   saveState(cfg.statePath, state);
 
   log.info(
-    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} bp=${buyingPower ?? 'na'} maint=${maintenanceRequirement ?? 'na'} init=${initialRequirement ?? 'na'} long=${longMarketValue ?? 'na'} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted} delever=${margin.delever}`,
+    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} bp=${buyingPower ?? 'na'} maint=${maintenanceRequirement ?? 'na'} init=${initialRequirement ?? 'na'} long=${longMarketValue ?? 'na'} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted} delever=${margin.delever} lock=${state.profitLock ?? 'none'} sessionPeak=${state.sessionPeakEquity?.toFixed?.(2) ?? state.sessionPeakEquity} sessionOpen=${state.sessionOpenEquity?.toFixed?.(2) ?? state.sessionOpenEquity}`,
   );
 
   if (!inRegularHours(now)) {
     log.info('outside NYSE regular hours; no orders');
     return;
   }
-
-  let statusDoc = null;
-  try {
-    statusDoc = await client.getStatus();
-  } catch (err) {
-    log.warn(`status unavailable: ${err.message}`);
-  }
-  if (statusDoc && !stockSessionOpen(statusDoc)) {
+  if (!venue.statusOpen) {
     log.info('predicted.gg stock class is closed; no orders');
     return;
   }
-
-  try {
-    const clock = await client.getClock();
-    const stock = (clock.classes ?? []).find((c) => c.asset_class === 'stock');
-    if (stock && stock.session && stock.session !== 'regular') {
-      log.info(`predicted.gg stock session is ${stock.session}; no market orders`);
-      return;
-    }
-  } catch (err) {
-    log.warn(`clock unavailable: ${err.message}; relying on local NYSE calendar`);
+  if (!venue.clockRegular) {
+    log.info(`predicted.gg stock session is ${venue.clockSession}; no market orders`);
+    return;
   }
 
-  if (!state.halted && !inTradeWindow(now, LIMITS.openBufferMin, LIMITS.closeBufferMin)) {
+  const lockActive = state.profitLock === 'trim' || state.profitLock === 'flatten';
+  if (!state.halted && !lockActive && !inTradeWindow(now, LIMITS.openBufferMin, LIMITS.closeBufferMin)) {
     log.info('inside regular hours but outside the trade buffer; waiting');
     return;
   }
 
-  const { quotes, failed } = await fetchUniverse(cfg.symbols);
+  const pending = pendingStockOrders(orders);
+  const pendingBuys = pending.filter((o) => o.side === 'buy');
+  const pendingSells = pending.filter((o) => o.side === 'sell');
+  if (state.halted && pending.length) {
+    if (!ctx.haltPendingSince) ctx.haltPendingSince = Date.now();
+    ctx.haltCancelTries = (ctx.haltCancelTries ?? 0) + 1;
+    if (!cfg.dryRun) {
+      for (const order of pending) {
+        if (!order.id) continue;
+        try {
+          await client.cancelOrder(order.id);
+          log.warn(`cancelled pending ${order.client_order_id} before flatten`);
+        } catch (err) {
+          log.warn(`cancel ${order.id} failed: ${err.message}`);
+        }
+      }
+    }
+    const timedOut = Date.now() - ctx.haltPendingSince >= (LIMITS.pendingHaltTimeoutMs ?? 180_000);
+    const triesExhausted = ctx.haltCancelTries >= (LIMITS.pendingHaltMaxTries ?? 3);
+    if (!timedOut && !triesExhausted) return;
+    log.warn('pending orders still working after cancel retries or timeout; flattening anyway');
+  } else if (lockActive && pendingBuys.length) {
+    if (!cfg.dryRun) {
+      for (const order of pendingBuys) {
+        if (!order.id) continue;
+        try {
+          await client.cancelOrder(order.id);
+          log.warn(`cancelled pending buy ${order.client_order_id} before profit-lock trim`);
+        } catch (err) {
+          log.warn(`cancel ${order.id} failed: ${err.message}`);
+        }
+      }
+    }
+    log.info('waiting for pending buys to cancel before profit-lock sells');
+    return;
+  } else {
+    ctx.haltPendingSince = null;
+    ctx.haltCancelTries = 0;
+  }
+  if (lockActive && pendingSells.length) {
+    log.info(
+      `holding for ${pendingSells.length} pending profit-lock sell(s); not resending until fill or cancel`,
+    );
+    return;
+  }
+  if (!state.halted && !lockActive && shouldHoldForPending(orders)) {
+    log.info(
+      `holding for ${pending.length} pending stock order(s); not resending until fill or cancel`,
+      pending.map((o) => ({ id: o.client_order_id, symbol: o.symbol, status: o.status })),
+    );
+    return;
+  }
+
+  ctx.rejectedSymbols = ctx.rejectedSymbols ?? new Set();
+  const missing = cfg.symbols.filter((s) => !ctx.instruments?.[s] && !ctx.rejectedSymbols.has(s));
+  const retryDue = !ctx.instrumentsLoadedAt || Date.now() - ctx.instrumentsLoadedAt >= (LIMITS.instrumentRetryMs ?? 300_000);
+  if (!ctx.instruments || (missing.length && retryDue)) {
+    const loaded = await loadInstruments(client, missing.length ? missing : cfg.symbols);
+    ctx.instruments = { ...(ctx.instruments ?? {}), ...loaded.instruments };
+    for (const symbol of loaded.rejected) ctx.rejectedSymbols.add(symbol);
+    ctx.symbols = cfg.symbols.filter((s) => ctx.instruments[s]);
+    if (ctx.symbols.length || ctx.rejectedSymbols.size) ctx.instrumentsLoadedAt = Date.now();
+    log.info(`stock universe ${ctx.symbols.join(',') || '(none verified)'}`);
+  }
+  if (!ctx.symbols?.length) {
+    log.warn('no verified stock instruments; not trading this cycle');
+    return;
+  }
+
+  const loadQuotes = ctx.fetchUniverse ?? fetchUniverse;
+  const { quotes, failed } = await loadQuotes(ctx.symbols);
   if (failed.length) log.warn('price feed gaps', failed);
   if (Object.keys(quotes).length === 0) {
     log.warn('no external prices; not trading this cycle');
     return;
   }
 
-  const instruments = ctx.instruments ?? (await loadInstruments(client, cfg.symbols));
-  ctx.instruments = instruments;
+  const instruments = ctx.instruments;
+  const quotesFiltered = quotes;
 
   const positions = (posDoc.items ?? []).filter((p) => !p.asset_class || p.asset_class === 'stock');
   const plan = buildPlan({
     equity,
-    cash: cash ?? 0,
     buyingPower: buyingPower ?? 0,
     longMarketValue: longMarketValue ?? 0,
     positions,
-    quotes,
+    quotes: quotesFiltered,
     instruments,
     sessionFills: state.sessionFills,
     windowFills: state.windowFills,
     halted: state.halted,
-    delever: !state.halted && margin.delever,
+    delever: !state.halted && !lockActive && margin.delever,
+    profitLock: state.halted ? null : state.profitLock,
+    pendingOrders: pending,
+    now,
     limits: LIMITS,
   });
 
   log.info(`plan ${plan.action} (${plan.reason}) orders=${plan.orders.length}`, {
     weights: plan.weights,
-    momentum: plan.momentum,
+    picked: plan.picked,
+    safeGross: plan.safeGross,
   });
 
   for (const draft of plan.orders) {
-    if (!inRegularHours(new Date())) {
+    if (!inRegularHours(now)) {
       log.warn('session ended before submit; aborting remaining orders');
       break;
     }
@@ -253,12 +376,13 @@ async function cycle(ctx) {
 
 async function main() {
   const cfg = loadConfig();
+  if (cfg.sessionClose) setSessionCloseOverride(cfg.sessionClose);
   initLog(cfg.logPath);
   const client = new PredictedClient({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
   const state = loadState(cfg.statePath);
 
   log.info(
-    `Northstar Momentum start handle=${cfg.handle} commit8=${cfg.commit8} dryRun=${cfg.dryRun} api=${cfg.baseUrl}`,
+    `Northstar Momentum aggressive start handle=${cfg.handle} commit8=${cfg.commit8} dryRun=${cfg.dryRun} api=${cfg.baseUrl} gross<=${LIMITS.maxGrossFrac}`,
   );
 
   try {
@@ -270,7 +394,7 @@ async function main() {
     log.warn(`could not read public profile for ${cfg.handle}: ${err.message}`);
   }
 
-  const ctx = { client, cfg, state, instruments: null };
+  const ctx = { client, cfg, state, instruments: null, symbols: null, instrumentsLoadedAt: 0 };
 
   while (true) {
     try {
@@ -283,7 +407,10 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exit(1);
-});
+const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}
