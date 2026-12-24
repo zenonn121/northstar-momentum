@@ -89,8 +89,43 @@ export function formatMoney(n) {
 /** Hard clip so no opening order approaches the venue 25% equity cap. */
 export function clipOrderNotional(notional, equity, limits) {
   if (!(equity > 0) || !(notional > 0)) return 0;
-  const cap = Math.min(limits.maxOrderFrac, limits.venueOrderCap * 0.5) * equity;
+  const cap = Math.min(limits.maxOrderFrac, limits.venueOrderCap * 0.8) * equity;
   return Math.min(notional, cap);
+}
+
+/** Split a share quantity into chunks that each stay under the per-order cap. */
+export function splitQty(totalQty, price, equity, limits, qtyIncrement = 1, minQty = 1) {
+  const qty = Number(totalQty);
+  if (!(qty > 0) || !(price > 0) || !(equity > 0)) return [];
+  const maxNotional = clipOrderNotional(equity * limits.maxOrderFrac, equity, limits);
+  const maxShares = Math.max(minQty, sharesForNotional(maxNotional, price, qtyIncrement, minQty) || minQty);
+  const chunks = [];
+  let left = qty;
+  while (left >= minQty) {
+    const take = Math.min(left, maxShares);
+    const rounded = qtyIncrement >= 1 ? Math.floor(take) : take;
+    if (!(rounded >= minQty)) break;
+    chunks.push(rounded);
+    left -= rounded;
+  }
+  return chunks;
+}
+
+/** Long stock buying power: initial margin is 50%, so $1 of BP funds $2 of stock. */
+export function maxBuyNotionalFromBuyingPower(buyingPower, limits) {
+  const bp = Number(buyingPower);
+  if (!Number.isFinite(bp) || bp <= 0) return 0;
+  const rate = limits.initialMarginRate > 0 ? limits.initialMarginRate : 0.5;
+  return (bp / rate) * (limits.buyingPowerUseFrac ?? 1);
+}
+
+export function grossExposureCap(equity, buyingPower, longMarketValue, limits) {
+  const eq = Number(equity);
+  if (!(eq > 0)) return 0;
+  const hard = Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2) * eq;
+  const room = maxBuyNotionalFromBuyingPower(buyingPower, limits);
+  const current = Math.max(0, Number(longMarketValue) || 0);
+  return Math.min(hard, current + room);
 }
 
 export function orderWouldBreachVenueCap(notional, equity, venueCap = 0.25) {

@@ -12,7 +12,7 @@ import { fetchUniverse } from './prices.mjs';
 import { inRegularHours, inTradeWindow, sessionDate } from './session.mjs';
 import { loadState, reserveSeq, saveState } from './state.mjs';
 import { formatClientOrderId, maxTaggedSeq, nextOrderSeq } from './tags.mjs';
-import { riskDecision, updatePeak } from './risk.mjs';
+import { marginDecision, riskDecision, updatePeak } from './risk.mjs';
 import { orderWouldBreachVenueCap } from './sizing.mjs';
 import { buildPlan } from './strategy.mjs';
 
@@ -137,6 +137,10 @@ async function cycle(ctx) {
 
   const equity = num(account.equity);
   const cash = num(account.cash);
+  const buyingPower = num(account.buying_power);
+  const maintenanceRequirement = num(account.maintenance_requirement);
+  const initialRequirement = num(account.initial_requirement);
+  const longMarketValue = num(account.long_market_value);
   if (!(equity > 0)) throw new Error('account equity unavailable');
 
   if (state.sessionOpenEquity == null) state.sessionOpenEquity = equity;
@@ -150,15 +154,22 @@ async function cycle(ctx) {
     peakEquity: state.peakEquity,
     limits: LIMITS,
   });
-  if (risk.halt && !state.halted) {
+  const margin = marginDecision({
+    equity,
+    buyingPower,
+    maintenanceRequirement,
+    longMarketValue,
+    limits: LIMITS,
+  });
+  if ((risk.halt || margin.flatten) && !state.halted) {
     state.halted = true;
-    state.haltReason = risk.reason;
-    log.warn(`risk halt: ${risk.reason}; flattening stock positions`);
+    state.haltReason = risk.reason || margin.reason;
+    log.warn(`risk halt: ${state.haltReason}; flattening stock positions`);
   }
   saveState(cfg.statePath, state);
 
   log.info(
-    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted}`,
+    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} bp=${buyingPower ?? 'na'} maint=${maintenanceRequirement ?? 'na'} init=${initialRequirement ?? 'na'} long=${longMarketValue ?? 'na'} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted} delever=${margin.delever}`,
   );
 
   if (!inRegularHours(now)) {
@@ -207,12 +218,15 @@ async function cycle(ctx) {
   const plan = buildPlan({
     equity,
     cash: cash ?? 0,
+    buyingPower: buyingPower ?? 0,
+    longMarketValue: longMarketValue ?? 0,
     positions,
     quotes,
     instruments,
     sessionFills: state.sessionFills,
     windowFills: state.windowFills,
     halted: state.halted,
+    delever: !state.halted && margin.delever,
     limits: LIMITS,
   });
 
@@ -228,7 +242,7 @@ async function cycle(ctx) {
     }
     const px = quotes[draft.symbol]?.price ?? num(positions.find((p) => p.symbol === draft.symbol)?.mark_price);
     const notional = px ? Number(draft.qty) * px : 0;
-    if (draft.side === 'buy' && orderWouldBreachVenueCap(notional, equity, LIMITS.venueOrderCap)) {
+    if (draft.side === 'buy' && !draft.reduceOnly && orderWouldBreachVenueCap(notional, equity, LIMITS.venueOrderCap)) {
       log.warn(`skipping ${draft.symbol} buy; notional would breach venue cap`);
       continue;
     }
