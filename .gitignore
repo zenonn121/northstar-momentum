@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+logs/
+node/.northstar-state.json
+node/.northstar-state.json.tmp
+*.log
+.DS_Store
