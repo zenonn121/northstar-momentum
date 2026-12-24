@@ -17,23 +17,6 @@ export const UNIVERSE = [
   'SPY',
 ];
 
-/** Fallback fund leverage when the instrument payload omits leverage_factor. */
-export const FUND_LEVERAGE = {
-  TQQQ: 3,
-  SOXL: 3,
-  UPRO: 3,
-  TECL: 3,
-  NVDL: 2,
-  TSLL: 2,
-  NVDA: 1,
-  TSLA: 1,
-  QQQ: 1,
-  SPY: 1,
-};
-
-/** predicted.gg starts levered-fund margin on positions opened at/after this instant. */
-export const LEVERED_FUND_MARGIN_FROM = '2026-12-28T14:30:00Z';
-
 export const LIMITS = {
   maxOrderFrac: 0.20,
   venueOrderCap: 0.25,
@@ -44,7 +27,7 @@ export const LIMITS = {
   venueMaxLeverage: 2.0,
   initialMarginRate: 0.50,
   maintenanceMarginRate: 0.25,
-  buyingPowerUseFrac: 0.90,
+  buyingPowerUseFrac: 0.975,
   dailyLossFrac: 0.05,
   peakDrawdownFrac: 0.10,
   maintenanceDeleverRatio: 1.50,
@@ -59,6 +42,9 @@ export const LIMITS = {
   fillsPerSessionMax: 8,
   windowFillFloor: 10,
   maxOrdersPerCycle: 12,
+  instrumentRetryMs: 300_000,
+  pendingHaltMaxTries: 3,
+  pendingHaltTimeoutMs: 180_000,
   pollMs: 60_000,
   openBufferMin: 5,
   closeBufferMin: 8,

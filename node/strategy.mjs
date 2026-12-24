@@ -1,11 +1,11 @@
-import { FUND_LEVERAGE, LIMITS } from './config.mjs';
+import { LIMITS } from './config.mjs';
 import {
   clipOrderNotional,
   formatQty,
   grossExposureCap,
-  initialMarginRateFor,
   maintenanceSafeGrossFrac,
   maxBuyNotionalFromBuyingPower,
+  prioritizeOrders,
   realizedVol,
   sharesForNotional,
   splitQty,
@@ -43,19 +43,35 @@ function pushSplit(orders, { symbol, side, qty, price, equity, limits, instrumen
   }
 }
 
-function rankCandidates(quotes, instruments, limits, now) {
-  const rows = [];
+function blendedScore(strength, vol) {
+  return Math.max(strength, 0) * (1 + Math.max(vol, 0));
+}
+
+export function rankCandidates(quotes, instruments, limits) {
+  const qualified = [];
+  const rest = [];
   for (const [symbol, quote] of Object.entries(quotes)) {
     const inst = instruments[symbol];
     if (inst?.asset_class && inst.asset_class !== 'stock') continue;
-    if (!trendEntry(quote, quote.closes)) continue;
     const strength = intradayStrength(quote) ?? 0;
     const vol = realizedVol(quote.closes) ?? 0.02;
-    rows.push({ symbol, strength, vol, quote });
+    const row = { symbol, strength, vol, score: blendedScore(strength, vol), quote };
+    if (trendEntry(quote, quote.closes)) qualified.push(row);
+    else rest.push(row);
   }
-  rows.sort((a, b) => b.strength - a.strength || b.vol - a.vol);
-  const n = Math.min(limits.maxNames ?? 4, Math.max(limits.minNames ?? 2, Math.min(rows.length, limits.maxNames ?? 4)));
-  return rows.slice(0, Math.min(n, rows.length));
+  qualified.sort((a, b) => b.score - a.score || b.vol - a.vol);
+  rest.sort((a, b) => b.score - a.score || b.vol - a.vol);
+  const maxNames = limits.maxNames ?? 4;
+  const minNames = limits.minNames ?? 2;
+  const picked = qualified.slice(0, maxNames);
+  if (picked.length < minNames) {
+    for (const row of rest) {
+      if (picked.length >= minNames) break;
+      if (!(row.strength > 0)) continue;
+      picked.push(row);
+    }
+  }
+  return picked.slice(0, maxNames);
 }
 
 export function buildPlan({
@@ -70,39 +86,40 @@ export function buildPlan({
   halted,
   delever,
   pendingOrders = [],
-  now = new Date(),
   limits = LIMITS,
 }) {
   const held = posMap(positions);
   if (halted) {
-    return { action: 'flatten', orders: flattenOrders(positions), reason: 'risk_halt' };
+    return { action: 'flatten', orders: prioritizeOrders(flattenOrders(positions), limits.maxOrdersPerCycle), reason: 'risk_halt' };
   }
   if (delever) {
     const orders = deleverOrders(positions, quotes, equity, limits.deleverGrossFrac, limits);
-    return { action: orders.length ? 'delever' : 'hold', orders, reason: 'margin_delever' };
+    return { action: orders.length ? 'delever' : 'hold', orders: prioritizeOrders(orders, limits.maxOrdersPerCycle), reason: 'margin_delever' };
   }
   if (Object.keys(quotes).length === 0) {
     return { action: 'hold', orders: [], reason: 'no_prices' };
   }
 
   const busy = pendingSymbols(pendingOrders);
-  const picked = rankCandidates(quotes, instruments, limits, now);
+  const picked = rankCandidates(quotes, instruments, limits);
   const pickedSymbols = picked.map((r) => r.symbol);
-  const safeGross = maintenanceSafeGrossFrac(
-    pickedSymbols.length ? pickedSymbols : Object.keys(quotes),
-    instruments,
-    limits,
-    now,
-    FUND_LEVERAGE,
-  );
+  const safeGross = maintenanceSafeGrossFrac(limits);
   const sizedLimits = { ...limits, safeGrossFrac: safeGross };
+  const leaders = picked.filter((r) => r.strength > 0);
+  const nameCap = Math.max(limits.maxNameFrac, safeGross / Math.max(1, leaders.length || picked.length));
 
   const weights = Object.fromEntries(Object.keys(quotes).map((s) => [s, 0]));
   if (picked.length > 0) {
-    const strengthSum = picked.reduce((a, r) => a + Math.max(r.strength, 0.001), 0);
+    const scoreSum = picked.reduce((a, r) => a + Math.max(r.score, 0.001), 0);
     for (const row of picked) {
-      weights[row.symbol] = (Math.max(row.strength, 0.001) / strengthSum) * safeGross;
-      weights[row.symbol] = Math.min(weights[row.symbol], limits.maxNameFrac);
+      weights[row.symbol] = Math.min((Math.max(row.score, 0.001) / scoreSum) * safeGross, nameCap);
+    }
+    let allocated = picked.reduce((a, r) => a + weights[r.symbol], 0);
+    if (allocated > 0 && allocated < safeGross) {
+      const scale = safeGross / allocated;
+      for (const row of picked) {
+        weights[row.symbol] = Math.min(weights[row.symbol] * scale, nameCap);
+      }
     }
   }
 
@@ -114,7 +131,7 @@ export function buildPlan({
   }
 
   const orders = [];
-  let bpLeft = Math.max(0, Number(buyingPower) || 0) * (limits.buyingPowerUseFrac ?? 1);
+  let bpLeft = maxBuyNotionalFromBuyingPower(buyingPower, limits);
 
   const symbols = new Set([...Object.keys(quotes), ...held.keys()]);
   for (const symbol of symbols) {
@@ -130,12 +147,10 @@ export function buildPlan({
     const inst = instruments[symbol] ?? { qty_increment: '1', min_qty: '1' };
     const inc = Number(inst.qty_increment ?? 1) || 1;
     const minQty = Number(inst.min_qty ?? 1) || 1;
-    const initRate = initialMarginRateFor(symbol, inst, limits, now, FUND_LEVERAGE);
-    const affordable = initRate > 0 ? bpLeft / initRate : 0;
 
     if (delta > limits.minTradeNotional) {
-      const room = Math.max(0, equity * limits.maxNameFrac - currentNotional);
-      const spend = Math.min(delta, room, affordable);
+      const room = Math.max(0, equity * nameCap - currentNotional);
+      const spend = Math.min(delta, room, bpLeft);
       const qty = sharesForNotional(spend, price, inc, minQty);
       if (qty >= minQty) {
         pushSplit(orders, {
@@ -148,7 +163,7 @@ export function buildPlan({
           instruments,
           reason: 'trend_rebalance_up',
         });
-        bpLeft = Math.max(0, bpLeft - qty * price * initRate);
+        bpLeft = Math.max(0, bpLeft - qty * price);
       }
     } else if ((delta < -limits.minTradeNotional || !(weights[symbol] > 0)) && qtyHeld > 0) {
       const sellNotional = weights[symbol] > 0 ? Math.min(-delta, currentNotional) : currentNotional;
@@ -206,7 +221,7 @@ export function buildPlan({
             reason: 'activity_round_trip',
             reduceOnly: true,
           });
-        } else if (bpLeft > price * qty) {
+        } else if (bpLeft >= price * qty) {
           orders.push({
             symbol: lead,
             side: 'buy',
@@ -218,12 +233,13 @@ export function buildPlan({
     }
   }
 
+  const ordered = prioritizeOrders(orders, limits.maxOrdersPerCycle ?? 12);
   return {
-    action: orders.length ? 'trade' : 'hold',
-    orders: orders.slice(0, limits.maxOrdersPerCycle ?? 12),
+    action: ordered.length ? 'trade' : 'hold',
+    orders: ordered,
     weights,
     picked: pickedSymbols,
     safeGross,
-    reason: orders.length ? 'trend_or_activity' : 'on_target',
+    reason: ordered.length ? 'trend_or_activity' : 'on_target',
   };
 }

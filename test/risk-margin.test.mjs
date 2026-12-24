@@ -9,7 +9,7 @@ describe('margin buffer', () => {
     const equity = 100_000;
     const long = 195_000;
     const maintenance = long * 0.25;
-    const buyingPower = equity - 0.5 * long;
+    const buyingPower = 2 * equity - long;
     const d = marginDecision({
       equity,
       buyingPower,
@@ -45,14 +45,10 @@ describe('margin buffer', () => {
     assert.equal(d.flatten, true);
   });
 
-  it('keeps a 3x fund book inside maintenance after the levered-fund rule starts', () => {
-    const safe = maintenanceSafeGrossFrac(
-      ['TQQQ', 'SOXL'],
-      { TQQQ: { leverage_factor: '3' }, SOXL: { leverage_factor: '3' } },
-      LIMITS,
-      new Date('2026-12-29T15:00:00Z'),
-    );
-    const impliedMaint = safe * 0.75;
+  it('keeps the 1.95x target inside the plain 25% maintenance buffer', () => {
+    const safe = maintenanceSafeGrossFrac(LIMITS);
+    const impliedMaint = LIMITS.maxGrossFrac * 0.25;
+    assert.ok(safe + 1e-12 >= LIMITS.maxGrossFrac);
     assert.ok(1 / impliedMaint >= LIMITS.maintenanceFlattenRatio - 1e-9);
   });
 });

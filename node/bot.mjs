@@ -5,6 +5,8 @@
  * Never places crypto or other non-stock race orders. Never trades outside NYSE regular hours.
  */
 
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { loadConfig, LIMITS } from './config.mjs';
 import { initLog, log } from './log.mjs';
 import { PredictedClient, stockSessionOpen } from './predicted.mjs';
@@ -114,9 +116,9 @@ async function submitOrder({ client, cfg, state, equity, draft }) {
   }
 }
 
-async function cycle(ctx) {
+export async function cycle(ctx) {
   const { client, cfg, state } = ctx;
-  const now = new Date();
+  const now = ctx.now instanceof Date ? ctx.now : new Date();
   const ymd = sessionDate(now);
 
   if (state.sessionDate !== ymd) {
@@ -212,19 +214,29 @@ async function cycle(ctx) {
   }
 
   const pending = pendingStockOrders(orders);
-  if (state.halted && pending.length && !cfg.dryRun) {
-    for (const order of pending) {
-      if (!order.id) continue;
-      try {
-        await client.cancelOrder(order.id);
-        log.warn(`cancelled pending ${order.client_order_id} before flatten`);
-      } catch (err) {
-        log.warn(`cancel ${order.id} failed: ${err.message}`);
+  if (state.halted && pending.length) {
+    if (!ctx.haltPendingSince) ctx.haltPendingSince = Date.now();
+    ctx.haltCancelTries = (ctx.haltCancelTries ?? 0) + 1;
+    if (!cfg.dryRun) {
+      for (const order of pending) {
+        if (!order.id) continue;
+        try {
+          await client.cancelOrder(order.id);
+          log.warn(`cancelled pending ${order.client_order_id} before flatten`);
+        } catch (err) {
+          log.warn(`cancel ${order.id} failed: ${err.message}`);
+        }
       }
     }
-    return;
+    const timedOut = Date.now() - ctx.haltPendingSince >= (LIMITS.pendingHaltTimeoutMs ?? 180_000);
+    const triesExhausted = ctx.haltCancelTries >= (LIMITS.pendingHaltMaxTries ?? 3);
+    if (!timedOut && !triesExhausted) return;
+    log.warn('pending orders still working after cancel retries or timeout; flattening anyway');
+  } else {
+    ctx.haltPendingSince = null;
+    ctx.haltCancelTries = 0;
   }
-  if (shouldHoldForPending(orders)) {
+  if (!state.halted && shouldHoldForPending(orders)) {
     log.info(
       `holding for ${pending.length} pending stock order(s); not resending until fill or cancel`,
       pending.map((o) => ({ id: o.client_order_id, symbol: o.symbol, status: o.status })),
@@ -232,10 +244,13 @@ async function cycle(ctx) {
     return;
   }
 
-  if (!ctx.instruments) {
-    const loaded = await loadInstruments(client, cfg.symbols);
-    ctx.instruments = loaded.instruments;
-    ctx.symbols = loaded.symbols;
+  const missing = cfg.symbols.filter((s) => !ctx.instruments?.[s]);
+  const retryDue = !ctx.instrumentsLoadedAt || Date.now() - ctx.instrumentsLoadedAt >= (LIMITS.instrumentRetryMs ?? 300_000);
+  if (!ctx.instruments || (missing.length && retryDue)) {
+    const loaded = await loadInstruments(client, missing.length ? missing : cfg.symbols);
+    ctx.instruments = { ...(ctx.instruments ?? {}), ...loaded.instruments };
+    ctx.symbols = cfg.symbols.filter((s) => ctx.instruments[s]);
+    if (ctx.symbols.length) ctx.instrumentsLoadedAt = Date.now();
     log.info(`stock universe ${ctx.symbols.join(',') || '(none verified)'}`);
   }
   if (!ctx.symbols?.length) {
@@ -243,7 +258,8 @@ async function cycle(ctx) {
     return;
   }
 
-  const { quotes, failed } = await fetchUniverse(ctx.symbols);
+  const loadQuotes = ctx.fetchUniverse ?? fetchUniverse;
+  const { quotes, failed } = await loadQuotes(ctx.symbols);
   if (failed.length) log.warn('price feed gaps', failed);
   if (Object.keys(quotes).length === 0) {
     log.warn('no external prices; not trading this cycle');
@@ -311,7 +327,7 @@ async function main() {
     log.warn(`could not read public profile for ${cfg.handle}: ${err.message}`);
   }
 
-  const ctx = { client, cfg, state, instruments: null };
+  const ctx = { client, cfg, state, instruments: null, symbols: null, instrumentsLoadedAt: 0 };
 
   while (true) {
     try {
@@ -324,7 +340,10 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exit(1);
-});
+const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exit(1);
+  });
+}

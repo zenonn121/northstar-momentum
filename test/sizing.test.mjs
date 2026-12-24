@@ -13,8 +13,7 @@ import {
   targetWeights,
 } from '../node/sizing.mjs';
 import { flattenOrders, marginDecision, riskDecision } from '../node/risk.mjs';
-import { maintenanceSafeGrossFrac, trendEntry } from '../node/sizing.mjs';
-import { FUND_LEVERAGE } from '../node/config.mjs';
+import { maintenanceSafeGrossFrac, prioritizeOrders, trendEntry } from '../node/sizing.mjs';
 import { inRegularHours, inTradeWindow } from '../node/session.mjs';
 
 function trendCloses(start, step, n = 20) {
@@ -85,7 +84,7 @@ describe('sizing', () => {
   it('caps new buys by Reg T buying power', () => {
     assert.equal(LIMITS.initialMarginRate, 0.5);
     const funded = maxBuyNotionalFromBuyingPower(50_000, LIMITS);
-    assert.ok(funded <= 50_000 / 0.5);
+    assert.equal(funded, 50_000 * LIMITS.buyingPowerUseFrac);
     const cap = grossExposureCap(100_000, 10_000, 180_000, LIMITS);
     assert.ok(cap <= 195_000);
     assert.ok(cap <= 180_000 + funded + 1e-6);
@@ -97,11 +96,21 @@ describe('sizing', () => {
     assert.equal(trendEntry({ openReturn: -0.01, dayReturn: -0.01 }, closes), false);
   });
 
-  it('cuts safe gross for 3x funds once levered-fund margin starts', () => {
-    const before = maintenanceSafeGrossFrac(['TQQQ'], { TQQQ: { leverage_factor: '3' } }, LIMITS, new Date('2026-12-24T15:00:00Z'), FUND_LEVERAGE);
-    const after = maintenanceSafeGrossFrac(['TQQQ'], { TQQQ: { leverage_factor: '3' } }, LIMITS, new Date('2026-12-28T15:00:00Z'), FUND_LEVERAGE);
-    assert.ok(before > after);
-    assert.ok(after < 1.2);
+  it('treats buying_power as notional room and keeps sells when truncating', () => {
+    assert.equal(maxBuyNotionalFromBuyingPower(20_000, { buyingPowerUseFrac: 1 }), 20_000);
+    const kept = prioritizeOrders([
+      { symbol: 'TQQQ', side: 'buy', qty: '10' },
+      { symbol: 'SPY', side: 'sell', qty: '2', reduceOnly: true },
+      { symbol: 'NVDA', side: 'buy', qty: '3' },
+    ], 2);
+    assert.equal(kept[0].side, 'sell');
+    assert.equal(kept.filter((o) => o.side === 'sell').length, 1);
+    assert.ok(kept.length <= 2);
+  });
+
+  it('caps safe gross with the plain 25% maintenance buffer', () => {
+    const safe = maintenanceSafeGrossFrac(LIMITS);
+    assert.ok(safe >= LIMITS.maxGrossFrac - 1e-12);
   });
 
   it('converts notional to whole shares', () => {

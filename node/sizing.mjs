@@ -126,46 +126,21 @@ export function splitQty(totalQty, price, equity, limits, qtyIncrement = 1, minQ
   return chunks;
 }
 
-/** Long stock buying power: initial margin is 50%, so $1 of BP funds $2 of stock. */
-export function maxBuyNotionalFromBuyingPower(buyingPower, limits, initialRate) {
+/**
+ * predicted.gg buying_power is notional room up to 2x equity (2*equity - gross),
+ * not margin dollars. Allowed new buys = buying_power * buyingPowerUseFrac.
+ */
+export function maxBuyNotionalFromBuyingPower(buyingPower, limits) {
   const bp = Number(buyingPower);
   if (!Number.isFinite(bp) || bp <= 0) return 0;
-  const rate = initialRate > 0 ? initialRate : (limits.initialMarginRate > 0 ? limits.initialMarginRate : 0.5);
-  return (bp / rate) * (limits.buyingPowerUseFrac ?? 1);
+  return bp * (limits.buyingPowerUseFrac ?? 1);
 }
 
-export function fundLeverage(symbol, instrument, fallback = {}) {
-  const fromApi = Number(instrument?.leverage_factor);
-  if (Number.isFinite(fromApi) && fromApi > 0) return fromApi;
-  const known = Number(fallback[symbol]);
-  return Number.isFinite(known) && known > 0 ? known : 1;
-}
-
-export function leveredFundMarginActive(now = new Date(), cutoffIso = '2026-12-28T14:30:00Z') {
-  return now.getTime() >= Date.parse(cutoffIso);
-}
-
-export function initialMarginRateFor(symbol, instrument, limits, now = new Date(), fallback = {}) {
-  const L = fundLeverage(symbol, instrument, fallback);
-  if (L > 1 && leveredFundMarginActive(now)) return Math.min(1, (limits.initialMarginRate ?? 0.5) * L);
-  return limits.initialMarginRate ?? 0.5;
-}
-
-export function maintenanceMarginRateFor(symbol, instrument, limits, now = new Date(), fallback = {}) {
-  const L = fundLeverage(symbol, instrument, fallback);
-  if (L > 1 && leveredFundMarginActive(now)) return Math.min(1, (limits.maintenanceMarginRate ?? 0.25) * L);
-  return limits.maintenanceMarginRate ?? 0.25;
-}
-
-/** Cap gross so implied maintenance stays above the flatten cushion. */
-export function maintenanceSafeGrossFrac(symbols, instruments, limits, now = new Date(), fallback = {}) {
-  const names = symbols?.length ? symbols : ['SPY'];
-  let worst = limits.maintenanceMarginRate ?? 0.25;
-  for (const symbol of names) {
-    worst = Math.max(worst, maintenanceMarginRateFor(symbol, instruments?.[symbol], limits, now, fallback));
-  }
+/** Cap gross so implied 25% maintenance stays above the flatten cushion. */
+export function maintenanceSafeGrossFrac(limits) {
+  const maint = limits.maintenanceMarginRate ?? 0.25;
   const flatten = limits.maintenanceFlattenRatio ?? 1.25;
-  const safe = 1 / (worst * flatten);
+  const safe = 1 / (maint * flatten);
   return Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2, safe);
 }
 
@@ -176,6 +151,23 @@ export function grossExposureCap(equity, buyingPower, longMarketValue, limits) {
   const room = maxBuyNotionalFromBuyingPower(buyingPower, limits);
   const current = Math.max(0, Number(longMarketValue) || 0);
   return Math.min(hard, current + room);
+}
+
+export function isReduceOrder(order) {
+  return order?.side === 'sell' || order?.reduceOnly === true;
+}
+
+/** Sells and reduce-only orders first. Truncation keeps every sell. */
+export function prioritizeOrders(orders, maxOrders) {
+  const sells = [];
+  const buys = [];
+  for (const order of orders ?? []) {
+    if (isReduceOrder(order)) sells.push(order);
+    else buys.push(order);
+  }
+  const cap = Number.isInteger(maxOrders) && maxOrders > 0 ? maxOrders : sells.length + buys.length;
+  const keptBuys = buys.slice(0, Math.max(0, cap - sells.length));
+  return [...sells, ...keptBuys];
 }
 
 export function orderWouldBreachVenueCap(notional, equity, venueCap = 0.25) {
