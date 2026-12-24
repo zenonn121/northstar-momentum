@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import { LIMITS } from '../node/config.mjs';
 import {
   clipOrderNotional,
+  grossExposureCap,
+  maxBuyNotionalFromBuyingPower,
   momentumOn,
   orderWouldBreachVenueCap,
   realizedVol,
   sharesForNotional,
+  splitQty,
   targetWeights,
 } from '../node/sizing.mjs';
-import { flattenOrders, riskDecision } from '../node/risk.mjs';
+import { flattenOrders, marginDecision, riskDecision } from '../node/risk.mjs';
 import { inRegularHours, inTradeWindow } from '../node/session.mjs';
 
 function trendCloses(start, step, n = 20) {
@@ -28,7 +31,7 @@ describe('sizing', () => {
     assert.equal(momentumOn(trendCloses(100, -0.8)), false);
   });
 
-  it('sizes inverse to volatility and stays inside name and gross caps', () => {
+  it('sizes inverse to volatility and can use moderate leverage up to 1.5x', () => {
     const symbols = ['SPY', 'AAPL', 'MSFT'];
     const weights = targetWeights({
       symbols,
@@ -43,7 +46,8 @@ describe('sizing', () => {
     }
     const gross = symbols.reduce((a, s) => a + weights[s], 0);
     assert.ok(gross <= LIMITS.maxGrossFrac + 1e-12);
-    assert.ok(gross < 0.25);
+    assert.ok(gross <= LIMITS.venueMaxLeverage + 1e-12);
+    assert.ok(LIMITS.maxGrossFrac > 1);
   });
 
   it('goes to cash when momentum is off', () => {
@@ -57,13 +61,32 @@ describe('sizing', () => {
     assert.equal(weights.AAPL, 0);
   });
 
-  it('clips every opening order well under the venue 25% cap', () => {
+  it('clips every opening order under the venue 25% cap', () => {
     const equity = 100_000;
     const clipped = clipOrderNotional(40_000, equity, LIMITS);
     assert.ok(clipped <= equity * LIMITS.maxOrderFrac);
     assert.ok(clipped < equity * 0.25);
     assert.equal(orderWouldBreachVenueCap(clipped, equity), false);
     assert.equal(orderWouldBreachVenueCap(30_000, equity), true);
+  });
+
+  it('splits a large add into several orders each under the 25% cap', () => {
+    const chunks = splitQty(80, 500, 100_000, LIMITS, 1, 1);
+    assert.ok(chunks.length >= 2);
+    for (const qty of chunks) {
+      assert.equal(orderWouldBreachVenueCap(qty * 500, 100_000), false);
+      assert.ok(qty * 500 <= 100_000 * LIMITS.maxOrderFrac + 1e-6);
+    }
+    assert.equal(chunks.reduce((a, b) => a + b, 0), 80);
+  });
+
+  it('caps new buys by Reg T buying power', () => {
+    assert.equal(LIMITS.initialMarginRate, 0.5);
+    const funded = maxBuyNotionalFromBuyingPower(50_000, LIMITS);
+    assert.ok(funded <= 50_000 / 0.5);
+    const cap = grossExposureCap(100_000, 10_000, 140_000, LIMITS);
+    assert.ok(cap <= 150_000);
+    assert.ok(cap <= 140_000 + funded + 1e-6);
   });
 
   it('converts notional to whole shares', () => {
@@ -73,9 +96,19 @@ describe('sizing', () => {
 });
 
 describe('risk and session', () => {
-  it('halts and asks to flatten on a daily loss', () => {
+  it('does not halt on a 0.5% daily dip under the 1.5% stop', () => {
     const d = riskDecision({
       equity: 99_500,
+      sessionOpenEquity: 100_000,
+      peakEquity: 100_000,
+      limits: LIMITS,
+    });
+    assert.equal(d.halt, false);
+  });
+
+  it('halts and asks to flatten on a 1.5% daily loss', () => {
+    const d = riskDecision({
+      equity: 98_400,
       sessionOpenEquity: 100_000,
       peakEquity: 100_000,
       limits: LIMITS,
@@ -84,14 +117,35 @@ describe('risk and session', () => {
     assert.equal(d.flatten, true);
   });
 
-  it('halts on peak drawdown even if the day is flat', () => {
+  it('halts on a 3% peak drawdown even if the day is flat', () => {
     const d = riskDecision({
-      equity: 99_100,
-      sessionOpenEquity: 99_150,
+      equity: 96_900,
+      sessionOpenEquity: 96_950,
       peakEquity: 100_000,
       limits: LIMITS,
     });
     assert.equal(d.halt, true);
+  });
+
+  it('de-levers when equity nears maintenance and flattens closer to liquidation', () => {
+    const soft = marginDecision({
+      equity: 100_000,
+      buyingPower: 20_000,
+      maintenanceRequirement: 70_000,
+      longMarketValue: 150_000,
+      limits: LIMITS,
+    });
+    assert.equal(soft.delever, true);
+    assert.equal(soft.flatten, false);
+
+    const hard = marginDecision({
+      equity: 100_000,
+      buyingPower: 20_000,
+      maintenanceRequirement: 90_000,
+      longMarketValue: 150_000,
+      limits: LIMITS,
+    });
+    assert.equal(hard.flatten, true);
   });
 
   it('builds flatten sells from long stock positions only', () => {
