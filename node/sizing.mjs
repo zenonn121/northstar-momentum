@@ -28,6 +28,21 @@ export function momentumOn(closes) {
   return last > slow && fast >= slow;
 }
 
+/** Intraday trend: last print above the session open, or above the prior close. */
+export function intradayStrength(quote) {
+  const openRet = Number(quote?.openReturn);
+  const dayRet = Number(quote?.dayReturn);
+  if (Number.isFinite(openRet)) return openRet;
+  if (Number.isFinite(dayRet)) return dayRet;
+  return null;
+}
+
+export function trendEntry(quote, closes) {
+  const strength = intradayStrength(quote);
+  if (!(strength > 0)) return false;
+  return momentumOn(closes) || strength > 0.004;
+}
+
 export function clip(n, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
 }
@@ -112,17 +127,52 @@ export function splitQty(totalQty, price, equity, limits, qtyIncrement = 1, minQ
 }
 
 /** Long stock buying power: initial margin is 50%, so $1 of BP funds $2 of stock. */
-export function maxBuyNotionalFromBuyingPower(buyingPower, limits) {
+export function maxBuyNotionalFromBuyingPower(buyingPower, limits, initialRate) {
   const bp = Number(buyingPower);
   if (!Number.isFinite(bp) || bp <= 0) return 0;
-  const rate = limits.initialMarginRate > 0 ? limits.initialMarginRate : 0.5;
+  const rate = initialRate > 0 ? initialRate : (limits.initialMarginRate > 0 ? limits.initialMarginRate : 0.5);
   return (bp / rate) * (limits.buyingPowerUseFrac ?? 1);
+}
+
+export function fundLeverage(symbol, instrument, fallback = {}) {
+  const fromApi = Number(instrument?.leverage_factor);
+  if (Number.isFinite(fromApi) && fromApi > 0) return fromApi;
+  const known = Number(fallback[symbol]);
+  return Number.isFinite(known) && known > 0 ? known : 1;
+}
+
+export function leveredFundMarginActive(now = new Date(), cutoffIso = '2026-12-28T14:30:00Z') {
+  return now.getTime() >= Date.parse(cutoffIso);
+}
+
+export function initialMarginRateFor(symbol, instrument, limits, now = new Date(), fallback = {}) {
+  const L = fundLeverage(symbol, instrument, fallback);
+  if (L > 1 && leveredFundMarginActive(now)) return Math.min(1, (limits.initialMarginRate ?? 0.5) * L);
+  return limits.initialMarginRate ?? 0.5;
+}
+
+export function maintenanceMarginRateFor(symbol, instrument, limits, now = new Date(), fallback = {}) {
+  const L = fundLeverage(symbol, instrument, fallback);
+  if (L > 1 && leveredFundMarginActive(now)) return Math.min(1, (limits.maintenanceMarginRate ?? 0.25) * L);
+  return limits.maintenanceMarginRate ?? 0.25;
+}
+
+/** Cap gross so implied maintenance stays above the flatten cushion. */
+export function maintenanceSafeGrossFrac(symbols, instruments, limits, now = new Date(), fallback = {}) {
+  const names = symbols?.length ? symbols : ['SPY'];
+  let worst = limits.maintenanceMarginRate ?? 0.25;
+  for (const symbol of names) {
+    worst = Math.max(worst, maintenanceMarginRateFor(symbol, instruments?.[symbol], limits, now, fallback));
+  }
+  const flatten = limits.maintenanceFlattenRatio ?? 1.25;
+  const safe = 1 / (worst * flatten);
+  return Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2, safe);
 }
 
 export function grossExposureCap(equity, buyingPower, longMarketValue, limits) {
   const eq = Number(equity);
   if (!(eq > 0)) return 0;
-  const hard = Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2) * eq;
+  const hard = Math.min(limits.maxGrossFrac, limits.venueMaxLeverage ?? 2, limits.safeGrossFrac ?? limits.maxGrossFrac) * eq;
   const room = maxBuyNotionalFromBuyingPower(buyingPower, limits);
   const current = Math.max(0, Number(longMarketValue) || 0);
   return Math.min(hard, current + room);

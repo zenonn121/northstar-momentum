@@ -2,32 +2,64 @@
 
 export const DEFAULT_API_URL = 'https://api.predicted.gg';
 export const DEFAULT_HANDLE = 'northstar-momentum-pcv4';
-export const UNIVERSE = ['SPY', 'AAPL', 'MSFT', 'JPM', 'XOM'];
+
+/** Candidate book: liquid stocks and levered ETFs. Runtime keeps only asset_class stock. */
+export const UNIVERSE = [
+  'TQQQ',
+  'SOXL',
+  'UPRO',
+  'TECL',
+  'NVDL',
+  'TSLL',
+  'NVDA',
+  'TSLA',
+  'QQQ',
+  'SPY',
+];
+
+/** Fallback fund leverage when the instrument payload omits leverage_factor. */
+export const FUND_LEVERAGE = {
+  TQQQ: 3,
+  SOXL: 3,
+  UPRO: 3,
+  TECL: 3,
+  NVDL: 2,
+  TSLL: 2,
+  NVDA: 1,
+  TSLA: 1,
+  QQQ: 1,
+  SPY: 1,
+};
+
+/** predicted.gg starts levered-fund margin on positions opened at/after this instant. */
+export const LEVERED_FUND_MARGIN_FROM = '2026-12-28T14:30:00Z';
 
 export const LIMITS = {
   maxOrderFrac: 0.20,
   venueOrderCap: 0.25,
-  maxNameFrac: 0.40,
-  maxGrossFrac: 1.50,
+  maxNameFrac: 0.90,
+  maxNames: 4,
+  minNames: 2,
+  maxGrossFrac: 1.95,
   venueMaxLeverage: 2.0,
   initialMarginRate: 0.50,
   maintenanceMarginRate: 0.25,
-  buyingPowerUseFrac: 0.85,
-  dailyLossFrac: 0.015,
-  peakDrawdownFrac: 0.03,
+  buyingPowerUseFrac: 0.90,
+  dailyLossFrac: 0.05,
+  peakDrawdownFrac: 0.10,
   maintenanceDeleverRatio: 1.50,
-  maintenanceFlattenRatio: 1.20,
-  minBuyingPowerFrac: 0.08,
-  deleverGrossFrac: 1.00,
-  targetDailyVol: 0.012,
-  minTradeNotional: 200,
-  activityNotional: 400,
+  maintenanceFlattenRatio: 1.25,
+  minBuyingPowerFrac: 0.05,
+  deleverGrossFrac: 1.40,
+  targetDailyVol: 0.08,
+  minTradeNotional: 250,
+  activityNotional: 500,
   fillsPerSessionTarget: 6,
   fillsPerSessionMin: 4,
   fillsPerSessionMax: 8,
   windowFillFloor: 10,
-  maxOrdersPerCycle: 10,
-  pollMs: 120_000,
+  maxOrdersPerCycle: 12,
+  pollMs: 60_000,
   openBufferMin: 5,
   closeBufferMin: 8,
 };

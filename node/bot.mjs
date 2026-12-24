@@ -15,6 +15,7 @@ import { formatClientOrderId, maxTaggedSeq, nextOrderSeq } from './tags.mjs';
 import { marginDecision, riskDecision, updatePeak } from './risk.mjs';
 import { orderWouldBreachVenueCap } from './sizing.mjs';
 import { buildPlan } from './strategy.mjs';
+import { pendingStockOrders, shouldHoldForPending } from './pending.mjs';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -49,15 +50,21 @@ function countWindowFills(orders) {
 
 async function loadInstruments(client, symbols) {
   const out = {};
+  const allowed = [];
   for (const symbol of symbols) {
     try {
-      out[symbol] = await client.getInstrument(symbol);
+      const inst = await client.getInstrument(symbol);
+      if (inst?.asset_class && inst.asset_class !== 'stock') {
+        log.warn(`skipping ${symbol}: asset_class=${inst.asset_class}`);
+        continue;
+      }
+      out[symbol] = inst;
+      allowed.push(symbol);
     } catch (err) {
       log.warn(`instrument ${symbol} unavailable: ${err.message}`);
-      out[symbol] = { symbol, qty_increment: '1', min_qty: '1', asset_class: 'stock' };
     }
   }
-  return out;
+  return { instruments: out, symbols: allowed };
 }
 
 async function submitOrder({ client, cfg, state, equity, draft }) {
@@ -204,35 +211,57 @@ async function cycle(ctx) {
     return;
   }
 
-  const { quotes, failed } = await fetchUniverse(cfg.symbols);
+  const pending = pendingStockOrders(orders);
+  if (shouldHoldForPending(orders)) {
+    log.info(
+      `holding for ${pending.length} pending stock order(s); not resending until fill or cancel`,
+      pending.map((o) => ({ id: o.client_order_id, symbol: o.symbol, status: o.status })),
+    );
+    return;
+  }
+
+  if (!ctx.instruments) {
+    const loaded = await loadInstruments(client, cfg.symbols);
+    ctx.instruments = loaded.instruments;
+    ctx.symbols = loaded.symbols;
+    log.info(`stock universe ${ctx.symbols.join(',') || '(none verified)'}`);
+  }
+  if (!ctx.symbols?.length) {
+    log.warn('no verified stock instruments; not trading this cycle');
+    return;
+  }
+
+  const { quotes, failed } = await fetchUniverse(ctx.symbols);
   if (failed.length) log.warn('price feed gaps', failed);
   if (Object.keys(quotes).length === 0) {
     log.warn('no external prices; not trading this cycle');
     return;
   }
 
-  const instruments = ctx.instruments ?? (await loadInstruments(client, cfg.symbols));
-  ctx.instruments = instruments;
+  const instruments = ctx.instruments;
+  const quotesFiltered = quotes;
 
   const positions = (posDoc.items ?? []).filter((p) => !p.asset_class || p.asset_class === 'stock');
   const plan = buildPlan({
     equity,
-    cash: cash ?? 0,
     buyingPower: buyingPower ?? 0,
     longMarketValue: longMarketValue ?? 0,
     positions,
-    quotes,
+    quotes: quotesFiltered,
     instruments,
     sessionFills: state.sessionFills,
     windowFills: state.windowFills,
     halted: state.halted,
     delever: !state.halted && margin.delever,
+    pendingOrders: pending,
+    now,
     limits: LIMITS,
   });
 
   log.info(`plan ${plan.action} (${plan.reason}) orders=${plan.orders.length}`, {
     weights: plan.weights,
-    momentum: plan.momentum,
+    picked: plan.picked,
+    safeGross: plan.safeGross,
   });
 
   for (const draft of plan.orders) {
@@ -258,7 +287,7 @@ async function main() {
   const state = loadState(cfg.statePath);
 
   log.info(
-    `Northstar Momentum start handle=${cfg.handle} commit8=${cfg.commit8} dryRun=${cfg.dryRun} api=${cfg.baseUrl}`,
+    `Northstar Momentum aggressive start handle=${cfg.handle} commit8=${cfg.commit8} dryRun=${cfg.dryRun} api=${cfg.baseUrl} gross<=${LIMITS.maxGrossFrac}`,
   );
 
   try {

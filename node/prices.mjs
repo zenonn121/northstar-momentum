@@ -47,11 +47,19 @@ function parseYahooChart(doc, symbol) {
     .filter((v) => Number.isFinite(v) && v > 0);
   const last = Number(meta.regularMarketPrice ?? closes[closes.length - 1]);
   if (!Number.isFinite(last) || last <= 0) throw new Error(`Yahoo price missing for ${symbol}`);
+  const prev = Number(meta.chartPreviousClose ?? meta.previousClose);
+  const open = Number(meta.regularMarketOpen ?? meta.regularMarketDayOpen);
   const ts = Number(meta.regularMarketTime);
+  const dayReturn = Number.isFinite(prev) && prev > 0 ? last / prev - 1 : null;
+  const openReturn = Number.isFinite(open) && open > 0 ? last / open - 1 : dayReturn;
   return {
     symbol,
     price: last,
     closes,
+    previousClose: Number.isFinite(prev) && prev > 0 ? prev : null,
+    sessionOpen: Number.isFinite(open) && open > 0 ? open : null,
+    dayReturn,
+    openReturn,
     asOf: Number.isFinite(ts) ? new Date(ts * 1000).toISOString() : new Date().toISOString(),
     source: 'yahoo',
   };
@@ -88,10 +96,16 @@ function parseStooqCsv(text, symbol) {
   }
   const last = closes[closes.length - 1];
   if (!Number.isFinite(last) || last <= 0) throw new Error(`Stooq price missing for ${symbol}`);
+  const prev = closes.length >= 2 ? closes[closes.length - 2] : null;
+  const dayReturn = prev && prev > 0 ? last / prev - 1 : null;
   return {
     symbol,
     price: last,
     closes,
+    previousClose: prev,
+    sessionOpen: null,
+    dayReturn,
+    openReturn: dayReturn,
     asOf: new Date().toISOString(),
     source: 'stooq',
   };
