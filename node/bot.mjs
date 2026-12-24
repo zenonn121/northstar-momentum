@@ -51,6 +51,27 @@ function countWindowFills(orders) {
   return n;
 }
 
+async function readVenueSession(client) {
+  let statusOpen = true;
+  let clockRegular = true;
+  let clockSession = null;
+  try {
+    const statusDoc = await client.getStatus();
+    if (statusDoc && !stockSessionOpen(statusDoc)) statusOpen = false;
+  } catch (err) {
+    log.warn(`status unavailable: ${err.message}`);
+  }
+  try {
+    const clock = await client.getClock();
+    const stock = (clock.classes ?? []).find((c) => c.asset_class === 'stock');
+    clockSession = stock?.session ?? null;
+    if (clockSession && clockSession !== 'regular') clockRegular = false;
+  } catch (err) {
+    log.warn(`clock unavailable: ${err.message}; relying on local NYSE calendar`);
+  }
+  return { statusOpen, clockRegular, clockSession, venueRegular: statusOpen && clockRegular };
+}
+
 async function loadInstruments(client, symbols) {
   const out = {};
   const allowed = [];
@@ -158,34 +179,42 @@ export async function cycle(ctx) {
   const longMarketValue = num(account.long_market_value);
   if (!(equity > 0)) throw new Error('account equity unavailable');
 
-  if (state.sessionOpenEquity == null) state.sessionOpenEquity = equity;
-  state.peakEquity = updatePeak(state.peakEquity, equity);
-  if (state.sessionPeakEquity == null) {
-    state.sessionPeakEquity = Math.max(state.sessionOpenEquity, equity);
-  } else {
-    state.sessionPeakEquity = updateSessionPeak(state.sessionPeakEquity, equity);
+  const venue = await readVenueSession(client);
+  const regularSession = inRegularHours(now) && venue.venueRegular;
+
+  if (regularSession) {
+    if (state.sessionOpenEquity == null) {
+      state.sessionOpenEquity = equity;
+      log.info(`regular-session start equity ${equity.toFixed(2)}`);
+    }
+    state.peakEquity = updatePeak(state.peakEquity, equity);
+    if (state.sessionPeakEquity == null) {
+      state.sessionPeakEquity = Math.max(state.sessionOpenEquity, equity);
+    } else {
+      state.sessionPeakEquity = updateSessionPeak(state.sessionPeakEquity, equity);
+    }
+    const lock = profitLockDecision({
+      equity,
+      sessionOpenEquity: state.sessionOpenEquity,
+      sessionPeakEquity: state.sessionPeakEquity,
+      lockState: state.profitLock,
+      minutesToClose: minutesToClose(now),
+      limits: LIMITS,
+    });
+    if (lock.lockState !== state.profitLock) {
+      log.warn(`profit lock ${lock.lockState ?? 'none'} (${lock.reason ?? 'clear'})`);
+    }
+    state.profitLock = lock.lockState;
+    state.profitLockReason = lock.reason;
   }
+
   state.sessionFills = countSessionFills(orders, ymd);
   state.windowFills = countWindowFills(orders);
 
-  const lock = profitLockDecision({
-    equity,
-    sessionOpenEquity: state.sessionOpenEquity,
-    sessionPeakEquity: state.sessionPeakEquity,
-    lockState: state.profitLock,
-    minutesToClose: minutesToClose(now),
-    limits: LIMITS,
-  });
-  if (lock.lockState !== state.profitLock) {
-    log.warn(`profit lock ${lock.lockState ?? 'none'} (${lock.reason ?? 'clear'})`);
-  }
-  state.profitLock = lock.lockState;
-  state.profitLockReason = lock.reason;
-
   const risk = riskDecision({
     equity,
-    sessionOpenEquity: state.sessionOpenEquity,
-    peakEquity: state.peakEquity,
+    sessionOpenEquity: regularSession ? state.sessionOpenEquity : null,
+    peakEquity: regularSession ? state.peakEquity : null,
     limits: LIMITS,
   });
   const margin = marginDecision({
@@ -195,7 +224,7 @@ export async function cycle(ctx) {
     longMarketValue,
     limits: LIMITS,
   });
-  if ((risk.halt || margin.flatten) && !state.halted) {
+  if (regularSession && (risk.halt || margin.flatten) && !state.halted) {
     state.halted = true;
     state.haltReason = risk.reason || margin.reason;
     log.warn(`risk halt: ${state.haltReason}; flattening stock positions`);
@@ -203,34 +232,20 @@ export async function cycle(ctx) {
   saveState(cfg.statePath, state);
 
   log.info(
-    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} bp=${buyingPower ?? 'na'} maint=${maintenanceRequirement ?? 'na'} init=${initialRequirement ?? 'na'} long=${longMarketValue ?? 'na'} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted} delever=${margin.delever} lock=${state.profitLock ?? 'none'} sessionPeak=${state.sessionPeakEquity?.toFixed?.(2) ?? state.sessionPeakEquity}`,
+    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} bp=${buyingPower ?? 'na'} maint=${maintenanceRequirement ?? 'na'} init=${initialRequirement ?? 'na'} long=${longMarketValue ?? 'na'} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted} delever=${margin.delever} lock=${state.profitLock ?? 'none'} sessionPeak=${state.sessionPeakEquity?.toFixed?.(2) ?? state.sessionPeakEquity} sessionOpen=${state.sessionOpenEquity?.toFixed?.(2) ?? state.sessionOpenEquity}`,
   );
 
   if (!inRegularHours(now)) {
     log.info('outside NYSE regular hours; no orders');
     return;
   }
-
-  let statusDoc = null;
-  try {
-    statusDoc = await client.getStatus();
-  } catch (err) {
-    log.warn(`status unavailable: ${err.message}`);
-  }
-  if (statusDoc && !stockSessionOpen(statusDoc)) {
+  if (!venue.statusOpen) {
     log.info('predicted.gg stock class is closed; no orders');
     return;
   }
-
-  try {
-    const clock = await client.getClock();
-    const stock = (clock.classes ?? []).find((c) => c.asset_class === 'stock');
-    if (stock && stock.session && stock.session !== 'regular') {
-      log.info(`predicted.gg stock session is ${stock.session}; no market orders`);
-      return;
-    }
-  } catch (err) {
-    log.warn(`clock unavailable: ${err.message}; relying on local NYSE calendar`);
+  if (!venue.clockRegular) {
+    log.info(`predicted.gg stock session is ${venue.clockSession}; no market orders`);
+    return;
   }
 
   const lockActive = state.profitLock === 'trim' || state.profitLock === 'flatten';

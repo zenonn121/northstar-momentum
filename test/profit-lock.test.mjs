@@ -317,6 +317,140 @@ describe('profit lock session wiring', () => {
     assert.equal(persisted.profitLock, null);
   });
 
+  it('ignores pre-market equity swings and captures start equity at the first regular-hours tick', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'northstar-premarket-'));
+    const statePath = join(dir, 'state.json');
+    const submitted = [];
+    const equity = { value: 100_200 };
+    const ctx = {
+      client: fakeClient({ equity, positions: [], submitted }),
+      cfg: { symbols: ['TQQQ', 'NVDL'], commit8: 'deadbeef', dryRun: false, statePath },
+      state: loadState(statePath),
+      instruments: { ...instruments },
+      symbols: ['TQQQ', 'NVDL'],
+      instrumentsLoadedAt: Date.now(),
+      now: new Date('2026-12-28T14:00:00Z'),
+      fetchUniverse: async () => ({ quotes, failed: [] }),
+    };
+
+    await cycle(ctx);
+    equity.value = 101_300;
+    ctx.now = new Date('2026-12-28T14:10:00Z');
+    await cycle(ctx);
+    equity.value = 100_700;
+    ctx.now = new Date('2026-12-28T14:20:00Z');
+    await cycle(ctx);
+
+    assert.equal(ctx.state.sessionOpenEquity, null);
+    assert.equal(ctx.state.sessionPeakEquity, null);
+    assert.equal(ctx.state.profitLock, null);
+    assert.equal(submitted.length, 0);
+
+    equity.value = 100_000;
+    ctx.now = new Date('2026-12-28T14:30:00Z');
+    await cycle(ctx);
+    assert.equal(ctx.state.sessionOpenEquity, 100_000);
+    assert.equal(ctx.state.sessionPeakEquity, 100_000);
+    assert.equal(ctx.state.profitLock, null);
+    assert.equal(submitted.some((o) => o.side === 'sell' && String(o.reason ?? '').includes('profit_lock')), false);
+  });
+
+  it('does not halt on a pre-market mark and measures the daily stop from regular-session start equity', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'northstar-dailystop-'));
+    const statePath = join(dir, 'state.json');
+    const submitted = [];
+    const equity = { value: 100_000 };
+    const ctx = {
+      client: fakeClient({ equity, positions: [], submitted }),
+      cfg: { symbols: ['TQQQ'], commit8: 'deadbeef', dryRun: true, statePath },
+      state: loadState(statePath),
+      instruments: { TQQQ: instruments.TQQQ },
+      symbols: ['TQQQ'],
+      instrumentsLoadedAt: Date.now(),
+      now: new Date('2026-12-28T14:00:00Z'),
+      fetchUniverse: async () => ({ quotes, failed: [] }),
+    };
+    await cycle(ctx);
+    equity.value = 94_000;
+    ctx.now = new Date('2026-12-28T14:20:00Z');
+    await cycle(ctx);
+    assert.equal(ctx.state.halted, false);
+    assert.equal(ctx.state.sessionOpenEquity, null);
+
+    equity.value = 100_000;
+    ctx.now = new Date('2026-12-28T14:30:00Z');
+    await cycle(ctx);
+    assert.equal(ctx.state.sessionOpenEquity, 100_000);
+    assert.equal(ctx.state.halted, false);
+
+    equity.value = 95_000;
+    ctx.now = new Date('2026-12-28T15:00:00Z');
+    await cycle(ctx);
+    assert.equal(ctx.state.halted, true);
+  });
+
+  it('does not update the session peak when the venue session is not regular', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'northstar-venue-'));
+    const statePath = join(dir, 'state.json');
+    const submitted = [];
+    const client = fakeClient({ equity: { value: 101_300 }, positions: [], submitted });
+    client.getClock = async () => ({ classes: [{ asset_class: 'stock', session: 'pre_market' }] });
+    const state = loadState(statePath);
+    state.sessionDate = '2026-12-28';
+    saveState(statePath, state);
+    const ctx = {
+      client,
+      cfg: { symbols: ['TQQQ'], commit8: 'deadbeef', dryRun: true, statePath },
+      state,
+      instruments: { TQQQ: instruments.TQQQ },
+      symbols: ['TQQQ'],
+      instrumentsLoadedAt: Date.now(),
+      now: new Date('2026-12-28T15:00:00Z'),
+      fetchUniverse: async () => ({ quotes, failed: [] }),
+    };
+    await cycle(ctx);
+    assert.equal(ctx.state.sessionOpenEquity, null);
+    assert.equal(ctx.state.sessionPeakEquity, null);
+    assert.equal(ctx.state.profitLock, null);
+  });
+
+  it('keeps start, peak, and lock across a mid-session restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'northstar-restart-keep-'));
+    const statePath = join(dir, 'state.json');
+    const state = loadState(statePath);
+    state.sessionDate = '2026-12-24';
+    state.sessionOpenEquity = 100_000;
+    state.sessionPeakEquity = 101_200;
+    state.profitLock = 'trim';
+    state.profitLockReason = 'profit_lock_tier_a';
+    state.peakEquity = 101_200;
+    saveState(statePath, state);
+
+    const submitted = [];
+    const ctx = {
+      client: fakeClient({
+        equity: { value: 100_900 },
+        positions: [{ symbol: 'TQQQ', qty: '1800', asset_class: 'stock', mark_price: '55' }],
+        submitted,
+      }),
+      cfg: { symbols: ['TQQQ', 'NVDL'], commit8: 'deadbeef', dryRun: false, statePath },
+      state: loadState(statePath),
+      instruments: { ...instruments },
+      symbols: ['TQQQ', 'NVDL'],
+      instrumentsLoadedAt: Date.now(),
+      now: new Date('2026-12-24T16:10:00Z'),
+      fetchUniverse: async () => ({ quotes, failed: [] }),
+    };
+    await cycle(ctx);
+    assert.equal(ctx.state.sessionOpenEquity, 100_000);
+    assert.equal(ctx.state.sessionPeakEquity, 101_200);
+    assert.equal(ctx.state.profitLock, 'trim');
+    const persisted = loadState(statePath);
+    assert.equal(persisted.sessionOpenEquity, 100_000);
+    assert.equal(persisted.sessionPeakEquity, 101_200);
+    assert.equal(persisted.profitLock, 'trim');
+  });
+
   it('near-close trim still runs inside the close buffer and tags sells', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'northstar-close-'));
     const statePath = join(dir, 'state.json');
