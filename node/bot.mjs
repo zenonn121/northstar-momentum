@@ -53,11 +53,13 @@ function countWindowFills(orders) {
 async function loadInstruments(client, symbols) {
   const out = {};
   const allowed = [];
+  const rejected = [];
   for (const symbol of symbols) {
     try {
       const inst = await client.getInstrument(symbol);
       if (inst?.asset_class !== 'stock') {
         log.warn(`skipping ${symbol}: asset_class=${inst?.asset_class ?? 'missing'}`);
+        rejected.push(symbol);
         continue;
       }
       out[symbol] = inst;
@@ -66,7 +68,7 @@ async function loadInstruments(client, symbols) {
       log.warn(`instrument ${symbol} unavailable: ${err.message}`);
     }
   }
-  return { instruments: out, symbols: allowed };
+  return { instruments: out, symbols: allowed, rejected };
 }
 
 async function submitOrder({ client, cfg, state, equity, draft }) {
@@ -244,13 +246,15 @@ export async function cycle(ctx) {
     return;
   }
 
-  const missing = cfg.symbols.filter((s) => !ctx.instruments?.[s]);
+  ctx.rejectedSymbols = ctx.rejectedSymbols ?? new Set();
+  const missing = cfg.symbols.filter((s) => !ctx.instruments?.[s] && !ctx.rejectedSymbols.has(s));
   const retryDue = !ctx.instrumentsLoadedAt || Date.now() - ctx.instrumentsLoadedAt >= (LIMITS.instrumentRetryMs ?? 300_000);
   if (!ctx.instruments || (missing.length && retryDue)) {
     const loaded = await loadInstruments(client, missing.length ? missing : cfg.symbols);
     ctx.instruments = { ...(ctx.instruments ?? {}), ...loaded.instruments };
+    for (const symbol of loaded.rejected) ctx.rejectedSymbols.add(symbol);
     ctx.symbols = cfg.symbols.filter((s) => ctx.instruments[s]);
-    if (ctx.symbols.length) ctx.instrumentsLoadedAt = Date.now();
+    if (ctx.symbols.length || ctx.rejectedSymbols.size) ctx.instrumentsLoadedAt = Date.now();
     log.info(`stock universe ${ctx.symbols.join(',') || '(none verified)'}`);
   }
   if (!ctx.symbols?.length) {

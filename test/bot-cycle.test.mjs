@@ -135,4 +135,40 @@ describe('bot cycle replay', () => {
     await cycle(ctx);
     assert.ok((ctx.symbols ?? []).length >= 1);
   });
+
+  it('does not recheck a confirmed non-stock symbol on the next cycle', async () => {
+    const seen = [];
+    const dir = mkdtempSync(join(tmpdir(), 'northstar-reject-'));
+    const client = {
+      async getAccount() {
+        return { equity: '100000', cash: '100000', buying_power: '200000', maintenance_requirement: '0', initial_requirement: '0', long_market_value: '0' };
+      },
+      async getPositions() { return { items: [] }; },
+      async listOrders() { return []; },
+      async getStatus() { return { classes: [{ asset_class: 'stock', open: true, state: 'open' }] }; },
+      async getClock() { return { classes: [{ asset_class: 'stock', session: 'regular' }] }; },
+      async getInstrument(symbol) {
+        seen.push(symbol);
+        if (symbol === 'BTC-USD') return { symbol, asset_class: 'crypto' };
+        return { symbol, asset_class: 'stock', qty_increment: '1', min_qty: '1' };
+      },
+      async placeOrder() { return { order: { status: 'filled', filled_qty: '1' } }; },
+    };
+    const ctx = {
+      client,
+      cfg: { symbols: ['TQQQ', 'BTC-USD'], commit8: 'deadbeef', dryRun: true, statePath: join(dir, 'state.json') },
+      state: loadState(join(dir, 'state.json')),
+      instruments: null,
+      symbols: null,
+      instrumentsLoadedAt: 0,
+      now: new Date('2026-12-24T15:00:00Z'),
+      fetchUniverse: async () => ({ quotes: {}, failed: [] }),
+    };
+    await cycle(ctx);
+    assert.equal(seen.filter((s) => s === 'BTC-USD').length, 1);
+    ctx.instrumentsLoadedAt = Date.now() - (5 * 60_000 + 1);
+    await cycle(ctx);
+    assert.equal(seen.filter((s) => s === 'BTC-USD').length, 1);
+    assert.deepEqual(ctx.symbols, ['TQQQ']);
+  });
 });

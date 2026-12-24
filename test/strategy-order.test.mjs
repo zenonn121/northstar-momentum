@@ -69,6 +69,55 @@ describe('order priority and ranking', () => {
     assert.ok(plan.orders.every((o, i, arr) => o.side === 'sell' || arr.slice(0, i).every((p) => p.side === 'sell')));
   });
 
+  it('skips a buy when remaining buying power is below minTradeNotional', () => {
+    const quotes = {
+      TQQQ: { symbol: 'TQQQ', price: 55, closes: closes(50), openReturn: 0.03, dayReturn: 0.03 },
+      NVDL: { symbol: 'NVDL', price: 12, closes: closes(11), openReturn: 0.02, dayReturn: 0.02 },
+    };
+    const instruments = {
+      TQQQ: { asset_class: 'stock', qty_increment: '1', min_qty: '1' },
+      NVDL: { asset_class: 'stock', qty_increment: '0.00000001', min_qty: '0.00000001' },
+    };
+    const limits = { ...LIMITS, minTradeNotional: 250, buyingPowerUseFrac: 1 };
+
+    const dustPlan = buildPlan({
+      equity: 100_000,
+      buyingPower: 0.0002,
+      longMarketValue: 180_000,
+      positions: [{ symbol: 'TQQQ', qty: '3272', asset_class: 'stock', mark_price: '55' }],
+      quotes,
+      instruments,
+      sessionFills: 8,
+      windowFills: 12,
+      halted: false,
+      delever: false,
+      limits,
+    });
+    assert.equal(dustPlan.orders.filter((o) => o.side === 'buy').length, 0);
+    assert.equal(dustPlan.orders.some((o) => Number(o.qty) > 0 && Number(o.qty) < 0.001), false);
+
+    const leftoverPlan = buildPlan({
+      equity: 100_000,
+      buyingPower: 40_000,
+      longMarketValue: 0,
+      positions: [],
+      quotes,
+      instruments,
+      sessionFills: 8,
+      windowFills: 12,
+      halted: false,
+      delever: false,
+      limits,
+    });
+    const buys = leftoverPlan.orders.filter((o) => o.side === 'buy');
+    assert.ok(buys.length >= 1);
+    for (const order of buys) {
+      const px = quotes[order.symbol].price;
+      assert.ok(Number(order.qty) * px + 1e-9 >= limits.minTradeNotional);
+    }
+    assert.equal(buys.some((o) => Number(o.qty) > 0 && Number(o.qty) < 0.001), false);
+  });
+
   it('still targets about 1.95x when only one name qualifies', () => {
     const quotes = {
       TQQQ: { symbol: 'TQQQ', price: 55, closes: closes(50), openReturn: 0.02, dayReturn: 0.02 },

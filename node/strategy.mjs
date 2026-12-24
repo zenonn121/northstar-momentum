@@ -151,8 +151,9 @@ export function buildPlan({
     if (delta > limits.minTradeNotional) {
       const room = Math.max(0, equity * nameCap - currentNotional);
       const spend = Math.min(delta, room, bpLeft);
+      if (spend < limits.minTradeNotional) continue;
       const qty = sharesForNotional(spend, price, inc, minQty);
-      if (qty >= minQty) {
+      if (qty >= minQty && qty * price >= limits.minTradeNotional) {
         pushSplit(orders, {
           symbol,
           side: 'buy',
