@@ -111,6 +111,10 @@ export class PredictedClient {
   placeOrder(order) {
     return this.request('/v1/orders', { method: 'POST', body: JSON.stringify(order) }, { retries: 4 });
   }
+
+  cancelOrder(orderId) {
+    return this.request(`/v1/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE' }, { retries: 3 });
+  }
 }
 
 export function stockSessionOpen(statusDoc) {

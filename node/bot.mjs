@@ -54,8 +54,8 @@ async function loadInstruments(client, symbols) {
   for (const symbol of symbols) {
     try {
       const inst = await client.getInstrument(symbol);
-      if (inst?.asset_class && inst.asset_class !== 'stock') {
-        log.warn(`skipping ${symbol}: asset_class=${inst.asset_class}`);
+      if (inst?.asset_class !== 'stock') {
+        log.warn(`skipping ${symbol}: asset_class=${inst?.asset_class ?? 'missing'}`);
         continue;
       }
       out[symbol] = inst;
@@ -212,6 +212,18 @@ async function cycle(ctx) {
   }
 
   const pending = pendingStockOrders(orders);
+  if (state.halted && pending.length && !cfg.dryRun) {
+    for (const order of pending) {
+      if (!order.id) continue;
+      try {
+        await client.cancelOrder(order.id);
+        log.warn(`cancelled pending ${order.client_order_id} before flatten`);
+      } catch (err) {
+        log.warn(`cancel ${order.id} failed: ${err.message}`);
+      }
+    }
+    return;
+  }
   if (shouldHoldForPending(orders)) {
     log.info(
       `holding for ${pending.length} pending stock order(s); not resending until fill or cancel`,

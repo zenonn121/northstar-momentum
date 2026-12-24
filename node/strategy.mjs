@@ -114,7 +114,7 @@ export function buildPlan({
   }
 
   const orders = [];
-  let bpLeft = maxBuyNotionalFromBuyingPower(buyingPower, limits);
+  let bpLeft = Math.max(0, Number(buyingPower) || 0) * (limits.buyingPowerUseFrac ?? 1);
 
   const symbols = new Set([...Object.keys(quotes), ...held.keys()]);
   for (const symbol of symbols) {
@@ -131,11 +131,11 @@ export function buildPlan({
     const inc = Number(inst.qty_increment ?? 1) || 1;
     const minQty = Number(inst.min_qty ?? 1) || 1;
     const initRate = initialMarginRateFor(symbol, inst, limits, now, FUND_LEVERAGE);
-    const nameBp = maxBuyNotionalFromBuyingPower(buyingPower, limits, initRate);
+    const affordable = initRate > 0 ? bpLeft / initRate : 0;
 
     if (delta > limits.minTradeNotional) {
       const room = Math.max(0, equity * limits.maxNameFrac - currentNotional);
-      const spend = Math.min(delta, room, bpLeft, nameBp);
+      const spend = Math.min(delta, room, affordable);
       const qty = sharesForNotional(spend, price, inc, minQty);
       if (qty >= minQty) {
         pushSplit(orders, {
@@ -148,7 +148,7 @@ export function buildPlan({
           instruments,
           reason: 'trend_rebalance_up',
         });
-        bpLeft = Math.max(0, bpLeft - qty * price * initRate / (limits.initialMarginRate || 0.5));
+        bpLeft = Math.max(0, bpLeft - qty * price * initRate);
       }
     } else if ((delta < -limits.minTradeNotional || !(weights[symbol] > 0)) && qtyHeld > 0) {
       const sellNotional = weights[symbol] > 0 ? Math.min(-delta, currentNotional) : currentNotional;

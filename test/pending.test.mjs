@@ -28,6 +28,13 @@ describe('pending-order guard', () => {
     assert.equal(shouldHoldForPending(orders), false);
   });
 
+  it('ignores rejected and expired orders', () => {
+    assert.equal(shouldHoldForPending([
+      { symbol: 'TQQQ', asset_class: 'stock', status: 'rejected' },
+      { symbol: 'SOXL', asset_class: 'stock', status: 'expired' },
+    ]), false);
+  });
+
   it('drops drafts for symbols that still have a working order', () => {
     const drafts = [
       { symbol: 'TQQQ', side: 'buy', qty: '10' },

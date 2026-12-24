@@ -12,13 +12,13 @@ export function riskDecision({ equity, sessionOpenEquity, peakEquity, limits }) 
   }
   if (Number.isFinite(sessionOpenEquity) && sessionOpenEquity > 0) {
     const dayRet = equity / sessionOpenEquity - 1;
-    if (dayRet <= -limits.dailyLossFrac) {
+    if (dayRet <= -limits.dailyLossFrac + 1e-12) {
       return { halt: true, flatten: true, delever: true, reason: `daily_loss_${(dayRet * 100).toFixed(3)}pct` };
     }
   }
   if (Number.isFinite(peakEquity) && peakEquity > 0) {
     const dd = 1 - equity / peakEquity;
-    if (dd >= limits.peakDrawdownFrac) {
+    if (dd + 1e-12 >= limits.peakDrawdownFrac) {
       return { halt: true, flatten: true, delever: true, reason: `peak_drawdown_${(dd * 100).toFixed(3)}pct` };
     }
   }

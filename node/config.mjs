@@ -49,7 +49,7 @@ export const LIMITS = {
   peakDrawdownFrac: 0.10,
   maintenanceDeleverRatio: 1.50,
   maintenanceFlattenRatio: 1.25,
-  minBuyingPowerFrac: 0.05,
+  minBuyingPowerFrac: 0.015,
   deleverGrossFrac: 1.40,
   targetDailyVol: 0.08,
   minTradeNotional: 250,
