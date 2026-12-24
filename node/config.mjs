@@ -48,7 +48,40 @@ export const LIMITS = {
   pollMs: 60_000,
   openBufferMin: 5,
   closeBufferMin: 8,
+  profitLockArmFrac: 0.01,
+  profitLockTierAGivebackFrac: 0.40,
+  profitLockTierBGivebackFrac: 0.60,
+  profitLockTrimGrossFrac: 1.0,
+  nearCloseMinutes: 10,
+  nearCloseGainFrac: 0.005,
 };
+
+const PROFIT_LOCK_DEFAULTS = {
+  profitLockArmFrac: 0.01,
+  profitLockTierAGivebackFrac: 0.40,
+  profitLockTierBGivebackFrac: 0.60,
+  profitLockTrimGrossFrac: 1.0,
+  nearCloseMinutes: 10,
+  nearCloseGainFrac: 0.005,
+};
+
+function envNumber(env, name, fallback) {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/** Overlay optional profit-lock env vars onto LIMITS. */
+export function applyLimitOverrides(env = process.env) {
+  LIMITS.profitLockArmFrac = envNumber(env, 'PROFIT_LOCK_ARM_FRAC', PROFIT_LOCK_DEFAULTS.profitLockArmFrac);
+  LIMITS.profitLockTierAGivebackFrac = envNumber(env, 'PROFIT_LOCK_TIER_A_GIVEBACK_FRAC', PROFIT_LOCK_DEFAULTS.profitLockTierAGivebackFrac);
+  LIMITS.profitLockTierBGivebackFrac = envNumber(env, 'PROFIT_LOCK_TIER_B_GIVEBACK_FRAC', PROFIT_LOCK_DEFAULTS.profitLockTierBGivebackFrac);
+  LIMITS.profitLockTrimGrossFrac = envNumber(env, 'PROFIT_LOCK_TRIM_GROSS_FRAC', PROFIT_LOCK_DEFAULTS.profitLockTrimGrossFrac);
+  LIMITS.nearCloseMinutes = envNumber(env, 'NEAR_CLOSE_MINUTES', PROFIT_LOCK_DEFAULTS.nearCloseMinutes);
+  LIMITS.nearCloseGainFrac = envNumber(env, 'NEAR_CLOSE_GAIN_FRAC', PROFIT_LOCK_DEFAULTS.nearCloseGainFrac);
+  return LIMITS;
+}
 
 function required(name) {
   const val = process.env[name]?.trim();
@@ -57,6 +90,8 @@ function required(name) {
 }
 
 export function loadConfig(argv = process.argv.slice(2)) {
+  applyLimitOverrides();
+  const closeOverride = process.env.SESSION_CLOSE?.trim() || null;
   const dryRun = argv.includes('--dry-run') || process.env.DRY_RUN === '1';
   const once = argv.includes('--once') || process.env.ONCE === '1';
   const apiKey = required('CT_API_KEY');
@@ -82,5 +117,6 @@ export function loadConfig(argv = process.argv.slice(2)) {
     symbols: UNIVERSE.slice(),
     statePath: process.env.NORTHSTAR_STATE_PATH?.trim() || new URL('./.northstar-state.json', import.meta.url).pathname,
     logPath: process.env.NORTHSTAR_LOG_PATH?.trim() || new URL('../logs/northstar.log', import.meta.url).pathname,
+    sessionClose: closeOverride || null,
   };
 }

@@ -20,6 +20,20 @@ const EARLY_CLOSE = {
   '2026-12-24': { hour: 13, minute: 0 },
 };
 
+let closeOverrideMin = null;
+
+/** Optional HH:MM override for the session close, used by near-close lock and the trade window. */
+export function setSessionCloseOverride(hhmm) {
+  if (hhmm == null || hhmm === '') {
+    closeOverrideMin = null;
+    return closeOverrideMin;
+  }
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(hhmm).trim());
+  if (!m) throw new Error('SESSION_CLOSE must be HH:MM in New York time');
+  closeOverrideMin = Number(m[1]) * 60 + Number(m[2]);
+  return closeOverrideMin;
+}
+
 export function nyParts(date = new Date()) {
   const fmt = new Intl.DateTimeFormat('en-US', {
     timeZone: NY,
@@ -56,6 +70,7 @@ export function isWeekend(parts) {
 }
 
 export function closeMinutes(ymd) {
+  if (Number.isFinite(closeOverrideMin)) return closeOverrideMin;
   const early = EARLY_CLOSE[ymd];
   if (early) return early.hour * 60 + early.minute;
   return 16 * 60;

@@ -12,7 +12,7 @@ import {
   trendEntry,
   intradayStrength,
 } from './sizing.mjs';
-import { deleverOrders, flattenOrders } from './risk.mjs';
+import { deleverOrders, flattenOrders, proportionalTrimOrders } from './risk.mjs';
 import { pendingSymbols } from './pending.mjs';
 
 function posMap(positions) {
@@ -85,12 +85,51 @@ export function buildPlan({
   windowFills,
   halted,
   delever,
+  profitLock = null,
   pendingOrders = [],
   limits = LIMITS,
 }) {
   const held = posMap(positions);
   if (halted) {
     return { action: 'flatten', orders: prioritizeOrders(flattenOrders(positions), limits.maxOrdersPerCycle), reason: 'risk_halt' };
+  }
+  if (profitLock === 'flatten') {
+    const orders = flattenOrders(positions).map((order) => ({ ...order, reason: 'profit_lock_flatten' }));
+    return { action: orders.length ? 'flatten' : 'hold', orders: prioritizeOrders(orders, limits.maxOrdersPerCycle), reason: 'profit_lock_flatten' };
+  }
+  if (profitLock === 'trim') {
+    const raw = proportionalTrimOrders(
+      positions,
+      quotes,
+      equity,
+      limits.profitLockTrimGrossFrac ?? 1,
+      instruments,
+      'profit_lock_trim',
+    );
+    const orders = [];
+    for (const draft of raw) {
+      const price = markPrice(held.get(draft.symbol), quotes[draft.symbol]);
+      if (!price) {
+        orders.push(draft);
+        continue;
+      }
+      pushSplit(orders, {
+        symbol: draft.symbol,
+        side: 'sell',
+        qty: Number(draft.qty),
+        price,
+        equity,
+        limits,
+        instruments,
+        reason: 'profit_lock_trim',
+        reduceOnly: true,
+      });
+    }
+    return {
+      action: orders.length ? 'trim' : 'hold',
+      orders: prioritizeOrders(orders, limits.maxOrdersPerCycle),
+      reason: 'profit_lock_trim',
+    };
   }
   if (delever) {
     const orders = deleverOrders(positions, quotes, equity, limits.deleverGrossFrac, limits);

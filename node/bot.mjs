@@ -11,10 +11,11 @@ import { loadConfig, LIMITS } from './config.mjs';
 import { initLog, log } from './log.mjs';
 import { PredictedClient, stockSessionOpen } from './predicted.mjs';
 import { fetchUniverse } from './prices.mjs';
-import { inRegularHours, inTradeWindow, sessionDate } from './session.mjs';
+import { inRegularHours, inTradeWindow, minutesToClose, sessionDate, setSessionCloseOverride } from './session.mjs';
 import { loadState, reserveSeq, saveState } from './state.mjs';
 import { formatClientOrderId, maxTaggedSeq, nextOrderSeq } from './tags.mjs';
 import { marginDecision, riskDecision, updatePeak } from './risk.mjs';
+import { profitLockDecision, updateSessionPeak } from './profit-lock.mjs';
 import { orderWouldBreachVenueCap } from './sizing.mjs';
 import { buildPlan } from './strategy.mjs';
 import { pendingStockOrders, shouldHoldForPending } from './pending.mjs';
@@ -126,9 +127,12 @@ export async function cycle(ctx) {
   if (state.sessionDate !== ymd) {
     state.sessionDate = ymd;
     state.sessionOpenEquity = null;
+    state.sessionPeakEquity = null;
     state.sessionFills = 0;
     state.halted = false;
     state.haltReason = null;
+    state.profitLock = null;
+    state.profitLockReason = null;
     saveState(cfg.statePath, state);
     log.info(`new session ${ymd}`);
   }
@@ -156,8 +160,27 @@ export async function cycle(ctx) {
 
   if (state.sessionOpenEquity == null) state.sessionOpenEquity = equity;
   state.peakEquity = updatePeak(state.peakEquity, equity);
+  if (state.sessionPeakEquity == null) {
+    state.sessionPeakEquity = Math.max(state.sessionOpenEquity, equity);
+  } else {
+    state.sessionPeakEquity = updateSessionPeak(state.sessionPeakEquity, equity);
+  }
   state.sessionFills = countSessionFills(orders, ymd);
   state.windowFills = countWindowFills(orders);
+
+  const lock = profitLockDecision({
+    equity,
+    sessionOpenEquity: state.sessionOpenEquity,
+    sessionPeakEquity: state.sessionPeakEquity,
+    lockState: state.profitLock,
+    minutesToClose: minutesToClose(now),
+    limits: LIMITS,
+  });
+  if (lock.lockState !== state.profitLock) {
+    log.warn(`profit lock ${lock.lockState ?? 'none'} (${lock.reason ?? 'clear'})`);
+  }
+  state.profitLock = lock.lockState;
+  state.profitLockReason = lock.reason;
 
   const risk = riskDecision({
     equity,
@@ -180,7 +203,7 @@ export async function cycle(ctx) {
   saveState(cfg.statePath, state);
 
   log.info(
-    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} bp=${buyingPower ?? 'na'} maint=${maintenanceRequirement ?? 'na'} init=${initialRequirement ?? 'na'} long=${longMarketValue ?? 'na'} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted} delever=${margin.delever}`,
+    `tick equity=${equity.toFixed(2)} cash=${cash?.toFixed?.(2) ?? cash} bp=${buyingPower ?? 'na'} maint=${maintenanceRequirement ?? 'na'} init=${initialRequirement ?? 'na'} long=${longMarketValue ?? 'na'} sessionFills=${state.sessionFills} windowFills=${state.windowFills} seq=${state.seq} halted=${state.halted} delever=${margin.delever} lock=${state.profitLock ?? 'none'} sessionPeak=${state.sessionPeakEquity?.toFixed?.(2) ?? state.sessionPeakEquity}`,
   );
 
   if (!inRegularHours(now)) {
@@ -210,12 +233,15 @@ export async function cycle(ctx) {
     log.warn(`clock unavailable: ${err.message}; relying on local NYSE calendar`);
   }
 
-  if (!state.halted && !inTradeWindow(now, LIMITS.openBufferMin, LIMITS.closeBufferMin)) {
+  const lockActive = state.profitLock === 'trim' || state.profitLock === 'flatten';
+  if (!state.halted && !lockActive && !inTradeWindow(now, LIMITS.openBufferMin, LIMITS.closeBufferMin)) {
     log.info('inside regular hours but outside the trade buffer; waiting');
     return;
   }
 
   const pending = pendingStockOrders(orders);
+  const pendingBuys = pending.filter((o) => o.side === 'buy');
+  const pendingSells = pending.filter((o) => o.side === 'sell');
   if (state.halted && pending.length) {
     if (!ctx.haltPendingSince) ctx.haltPendingSince = Date.now();
     ctx.haltCancelTries = (ctx.haltCancelTries ?? 0) + 1;
@@ -234,11 +260,31 @@ export async function cycle(ctx) {
     const triesExhausted = ctx.haltCancelTries >= (LIMITS.pendingHaltMaxTries ?? 3);
     if (!timedOut && !triesExhausted) return;
     log.warn('pending orders still working after cancel retries or timeout; flattening anyway');
+  } else if (lockActive && pendingBuys.length) {
+    if (!cfg.dryRun) {
+      for (const order of pendingBuys) {
+        if (!order.id) continue;
+        try {
+          await client.cancelOrder(order.id);
+          log.warn(`cancelled pending buy ${order.client_order_id} before profit-lock trim`);
+        } catch (err) {
+          log.warn(`cancel ${order.id} failed: ${err.message}`);
+        }
+      }
+    }
+    log.info('waiting for pending buys to cancel before profit-lock sells');
+    return;
   } else {
     ctx.haltPendingSince = null;
     ctx.haltCancelTries = 0;
   }
-  if (!state.halted && shouldHoldForPending(orders)) {
+  if (lockActive && pendingSells.length) {
+    log.info(
+      `holding for ${pendingSells.length} pending profit-lock sell(s); not resending until fill or cancel`,
+    );
+    return;
+  }
+  if (!state.halted && !lockActive && shouldHoldForPending(orders)) {
     log.info(
       `holding for ${pending.length} pending stock order(s); not resending until fill or cancel`,
       pending.map((o) => ({ id: o.client_order_id, symbol: o.symbol, status: o.status })),
@@ -284,7 +330,8 @@ export async function cycle(ctx) {
     sessionFills: state.sessionFills,
     windowFills: state.windowFills,
     halted: state.halted,
-    delever: !state.halted && margin.delever,
+    delever: !state.halted && !lockActive && margin.delever,
+    profitLock: state.halted ? null : state.profitLock,
     pendingOrders: pending,
     now,
     limits: LIMITS,
@@ -297,7 +344,7 @@ export async function cycle(ctx) {
   });
 
   for (const draft of plan.orders) {
-    if (!inRegularHours(new Date())) {
+    if (!inRegularHours(now)) {
       log.warn('session ended before submit; aborting remaining orders');
       break;
     }
@@ -314,6 +361,7 @@ export async function cycle(ctx) {
 
 async function main() {
   const cfg = loadConfig();
+  if (cfg.sessionClose) setSessionCloseOverride(cfg.sessionClose);
   initLog(cfg.logPath);
   const client = new PredictedClient({ baseUrl: cfg.baseUrl, apiKey: cfg.apiKey });
   const state = loadState(cfg.statePath);
